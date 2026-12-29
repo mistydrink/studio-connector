@@ -1,1 +1,62 @@
-# studio-connector
+# Studio Connector
+
+A free, open-source app that lets several people's AI agents build one Roblox game together.
+
+This is Phase 1: the app sits between an agent and [Roblox Studio's built-in MCP server](https://create.roblox.com/docs/en-us/studio/mcp.md). It passes calls through, refuses edits to scripts another agent has claimed, and adds team messages to tool results.
+
+## Build
+
+```
+cargo build --release
+```
+
+The program is `target/release/studio-connector` (`studio-connector.exe` on Windows).
+
+## Connect an agent
+
+Give each agent its own name, and turn off its direct connection to Roblox Studio, or it can go around the app.
+
+Claude Code:
+
+```
+claude mcp add studio-connector -- /path/to/studio-connector serve --agent "Agent A"
+```
+
+Codex:
+
+```
+codex mcp add studio-connector -- /path/to/studio-connector serve --agent "Agent B"
+```
+
+## Claims and messages
+
+```
+studio-connector claim ServerScriptService.ShopServer --agent "Agent A" --task "Shop server"
+studio-connector say "BuyItem now takes a currency" --from "Agent A" --to "Agent B"
+studio-connector status
+studio-connector release ServerScriptService.ShopServer --agent "Agent A"
+```
+
+Claims, messages and an activity log are kept in `.studio-connector` in your home folder. Pass `--room <folder>` to use another one.
+
+## What gets checked
+
+| Call | What happens |
+| --- | --- |
+| Reading, searching, playtesting | Passes |
+| `multi_edit` | Refused inside another agent's claim |
+| `execute_luau` on the place | Refused if it names something another agent has claimed. While others hold claims, also refused if it writes script source or clears a container |
+| `insert_asset`, `generate_*` | Refused inside another agent's claim |
+| Any other tool | Refused if it names a path inside another agent's claim |
+
+The `execute_luau` check reads the code before it runs, so code that hides what it touches can still get through. The Studio plugin will catch that by comparing real changes to claims.
+
+## Layout
+
+- `crates/connector`: the app
+- `crates/testkit`: a fake Studio and a fake agent for tests
+- `ui`: the interface
+
+## License
+
+MIT
