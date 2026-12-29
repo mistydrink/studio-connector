@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub fn default_command() -> Command {
     if cfg!(windows) {
@@ -28,4 +30,16 @@ pub fn command(custom: &[OsString]) -> Command {
         }
         None => default_command(),
     }
+}
+
+pub fn stop(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }

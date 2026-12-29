@@ -1,13 +1,13 @@
 use crate::policy::{self, Refusal};
 use crate::room::{Message, RoomStore};
+use crate::studio;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
-use std::time::{Duration, Instant};
 
 const INSTRUCTIONS: &str = "Studio Connector sits between you and Roblox Studio because other \
 agents and people work on this same game. It refuses edits to parts someone else has claimed: leave \
@@ -47,18 +47,18 @@ pub fn run<R, W>(
     room: RoomStore,
     from_agent: R,
     to_agent: W,
-    mut studio: Command,
+    mut command: Command,
 ) -> Result<()>
 where
     R: Read + Send + 'static,
     W: Write,
 {
-    let mut child = studio
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .with_context(|| format!("could not start Studio's MCP server ({studio:?})"))?;
+        .with_context(|| format!("could not start Studio's MCP server ({command:?})"))?;
     let (sender, events) = channel();
     forward(
         from_agent,
@@ -92,7 +92,7 @@ where
         }
     }
     proxy.to_studio = None;
-    stop(&mut child);
+    studio::stop(&mut child);
     result
 }
 
@@ -114,18 +114,6 @@ fn forward(
         }
         let _ = sender.send(closed);
     });
-}
-
-fn stop(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 impl<W: Write> Proxy<W> {
