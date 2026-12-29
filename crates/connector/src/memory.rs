@@ -456,6 +456,11 @@ impl Room {
         if name.is_empty() || text.trim().is_empty() {
             bail!("a contract needs a name, such as BuyItem, and a text that says how to use it");
         }
+        if text.trim().eq_ignore_ascii_case(&name) {
+            bail!(
+                "that text only repeats the name. Say exactly how to connect: the full path and class, every argument in order, and what comes back"
+            );
+        }
         let room = self;
         room.check_go_ahead(agent)?;
         let mine = match room.publisher(&name) {
@@ -862,6 +867,7 @@ mod tests {
         store.start_task("a", "server", WORDS).unwrap();
         store.start_task("b", "window", WORDS).unwrap();
         assert!(store.publish_contract("b", "BuyItem", "mine").is_err());
+        assert!(store.publish_contract("a", "BuyItem", "buyitem ").is_err());
         store.publish_contract("a", "BuyItem", "one").unwrap();
         assert!(store.finish_task("b", "works", &[]).is_err());
         store.open_updates("b").unwrap();
