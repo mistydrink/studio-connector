@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/connector", "crates/testkit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/mistydrink/studio-connector"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+studio-connector = { path = "crates/connector" }
