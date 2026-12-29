@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use studio_connector::{room::RoomStore, studio};
+use studio_connector::{room::RoomStore, setup, studio};
 use testkit::{FakeAgent, all_text};
 
 const SERVER: &str = "ServerScriptService.ShopServer";
@@ -99,6 +99,7 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
     }
     let work = dir.join("work");
     fs::create_dir_all(&work)?;
+    setup::write_notes(&work)?;
     let scripts = dir.join("scripts.json");
     fs::write(&scripts, "{}")?;
     let studio = if cli.real_studio {
