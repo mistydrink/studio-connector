@@ -1,3 +1,4 @@
+use crate::memory::{Contract, MapEntry, Task, TaskState};
 use crate::path::InstancePath;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Claim {
@@ -14,6 +15,8 @@ pub struct Claim {
     pub owner: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leased: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +35,73 @@ pub struct Room {
     pub messages: Vec<Message>,
     pub seen: BTreeMap<String, u64>,
     pub read: BTreeMap<String, u64>,
+    pub agents: BTreeMap<String, u64>,
+    pub brief: String,
+    pub rules: Vec<String>,
+    pub tasks: Vec<Task>,
+    pub contracts: Vec<Contract>,
+    pub map: Vec<MapEntry>,
+}
+
+pub const LEASE: Duration = Duration::from_secs(120);
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+impl Room {
+    pub fn is_connected(&self, agent: &str) -> bool {
+        self.agents
+            .get(agent)
+            .is_some_and(|seen| now().saturating_sub(*seen) < LEASE.as_millis() as u64)
+    }
+
+    pub fn is_live(&self, claim: &Claim) -> bool {
+        !claim.leased
+            || self.is_connected(&claim.owner)
+            || self.tasks.iter().any(|task| {
+                task.state == TaskState::Review && claim.task.as_deref() == Some(&task.card.id)
+            })
+    }
+
+    pub fn live_claims(&self) -> Vec<Claim> {
+        let live = self.claims.iter().filter(|claim| self.is_live(claim));
+        live.cloned().collect()
+    }
+
+    pub(crate) fn add_claim(&mut self, claim: Claim) -> Result<()> {
+        let wanted = InstancePath::parse(&claim.path);
+        if wanted.is_empty() {
+            bail!("a claim needs a path, such as ServerScriptService.ShopServer");
+        }
+        let overlaps = |held: &Claim| {
+            let area = InstancePath::parse(&held.path);
+            held.owner != claim.owner && (area.contains(&wanted) || wanted.contains(&area))
+        };
+        if let Some(held) = self
+            .claims
+            .iter()
+            .find(|held| overlaps(held) && self.is_live(held))
+        {
+            bail!("{} already holds {}", held.owner, held.path);
+        }
+        self.claims
+            .retain(|held| !overlaps(held) && InstancePath::parse(&held.path) != wanted);
+        self.claims.push(claim);
+        Ok(())
+    }
+
+    pub(crate) fn post(&mut self, from: &str, to: Option<String>, text: &str) {
+        let id = self.messages.last().map_or(1, |message| message.id + 1);
+        self.messages.push(Message {
+            id,
+            from: from.to_string(),
+            to,
+            text: text.to_string(),
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,7 +132,7 @@ impl RoomStore {
         }
     }
 
-    fn update<T>(&self, change: impl FnOnce(&mut Room) -> Result<T>) -> Result<T> {
+    pub fn update<T>(&self, change: impl FnOnce(&mut Room) -> Result<T>) -> Result<T> {
         fs::create_dir_all(&self.dir)?;
         let lock = File::create(self.dir.join("room.lock"))?;
         lock.lock()?;
@@ -75,24 +145,19 @@ impl RoomStore {
     }
 
     pub fn claim(&self, path: &str, owner: &str, task: Option<String>) -> Result<()> {
-        let wanted = InstancePath::parse(path);
-        if wanted.is_empty() {
-            bail!("a claim needs a path, such as ServerScriptService.ShopServer");
-        }
         self.update(|room| {
-            for held in room.claims.iter().filter(|held| held.owner != owner) {
-                let area = InstancePath::parse(&held.path);
-                if area.contains(&wanted) || wanted.contains(&area) {
-                    bail!("{} already holds {}", held.owner, held.path);
-                }
-            }
-            room.claims
-                .retain(|held| InstancePath::parse(&held.path) != wanted);
-            room.claims.push(Claim {
+            room.add_claim(Claim {
                 path: path.trim().to_string(),
                 owner: owner.to_string(),
                 task,
-            });
+                leased: false,
+            })
+        })
+    }
+
+    pub fn renew(&self, agent: &str) -> Result<()> {
+        self.update(|room| {
+            room.agents.insert(agent.to_string(), now());
             Ok(())
         })
     }
@@ -112,13 +177,7 @@ impl RoomStore {
 
     pub fn say(&self, from: &str, to: Option<String>, text: &str) -> Result<()> {
         self.update(|room| {
-            let id = room.messages.last().map_or(1, |message| message.id + 1);
-            room.messages.push(Message {
-                id,
-                from: from.to_string(),
-                to,
-                text: text.to_string(),
-            });
+            room.post(from, to, text);
             Ok(())
         })
     }
@@ -156,9 +215,8 @@ impl RoomStore {
 
     pub fn log(&self, agent: &str, tool: &str, outcome: &str, detail: &str) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
-        let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let mut line = serde_json::to_vec(&json!({
-            "time": time, "agent": agent, "tool": tool, "outcome": outcome, "detail": detail,
+            "time": now(), "agent": agent, "tool": tool, "outcome": outcome, "detail": detail,
         }))?;
         line.push(b'\n');
         OpenOptions::new()
@@ -170,7 +228,7 @@ impl RoomStore {
     }
 }
 
-fn after(room: &Room, marks: &BTreeMap<String, u64>, agent: &str) -> Vec<Message> {
+pub(crate) fn after(room: &Room, marks: &BTreeMap<String, u64>, agent: &str) -> Vec<Message> {
     let seen = marks.get(agent).copied().unwrap_or(0);
     room.messages
         .iter()

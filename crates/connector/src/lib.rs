@@ -1,7 +1,11 @@
+pub mod briefing;
 pub mod client;
+pub mod memory;
 pub mod path;
 pub mod policy;
 pub mod proxy;
 pub mod room;
+pub mod scan;
 pub mod setup;
 pub mod studio;
+pub mod tools;

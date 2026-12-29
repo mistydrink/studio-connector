@@ -15,8 +15,10 @@ fn main() -> Result<()> {
             .nth(1)
             .context("usage: fake-studio <scripts.json>")?,
     );
-    let scripts = serde_json::from_str(&fs::read_to_string(&file)?)?;
-    let mut studio = Studio { file, scripts };
+    let mut studio = Studio {
+        file,
+        scripts: Map::new(),
+    };
     let mut out = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
@@ -60,6 +62,9 @@ fn main() -> Result<()> {
 
 impl Studio {
     fn call(&mut self, tool: &str, arguments: &Value) -> Result<String> {
+        let lock = fs::File::create(self.file.with_extension("lock"))?;
+        lock.lock()?;
+        self.scripts = serde_json::from_str(&fs::read_to_string(&self.file)?)?;
         let text = |key: &str| arguments[key].as_str().unwrap_or("").to_string();
         let path = |key: &str| text(key).trim_start_matches("game.").to_string();
         match tool {
@@ -118,6 +123,14 @@ impl Studio {
                 self.scripts.insert(target.clone(), source.into());
                 fs::write(&self.file, serde_json::to_vec_pretty(&self.scripts)?)?;
                 Ok(format!("Edited {target}"))
+            }
+            "execute_luau" if text("code").contains("studio-connector scan") => {
+                let rows: Vec<_> = self
+                    .scripts
+                    .keys()
+                    .map(|key| format!("Script|{key}"))
+                    .collect();
+                Ok(format!("MAP~~{}~~END", rows.join("~~")))
             }
             "execute_luau" => Ok("nil".into()),
             _ => bail!("Unknown tool {tool}"),

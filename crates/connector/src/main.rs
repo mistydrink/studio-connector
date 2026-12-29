@@ -2,7 +2,11 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use studio_connector::{proxy, room::RoomStore, setup, studio};
+use studio_connector::{
+    briefing, client::StudioClient, memory::Plan, proxy, room::RoomStore, scan, setup, studio,
+};
+
+const EXAMPLE: &str = include_str!("example-plan.toml");
 
 #[derive(Parser)]
 #[command(
@@ -57,7 +61,30 @@ enum Action {
         #[arg(default_value = ".")]
         folder: PathBuf,
     },
-    #[command(about = "Show claims")]
+    #[command(
+        about = "Load the brief, rules and task cards from a file, or load it again after a change"
+    )]
+    Plan {
+        #[arg(required_unless_present = "example")]
+        file: Option<PathBuf>,
+        #[arg(long, help = "Print a plan to start from")]
+        example: bool,
+    },
+    #[command(about = "Read the open place and list what already exists for the agents")]
+    Scan {
+        #[arg(last = true, help = "Start this instead of Studio's own MCP server")]
+        studio: Vec<OsString>,
+    },
+    #[command(about = "Accept a task that was handed in and free its area")]
+    Accept { task: String },
+    #[command(about = "Send a task back to its agent with a reason")]
+    SendBack {
+        task: String,
+        reason: String,
+        #[arg(long, help = "Take it from the agent so anyone can start it")]
+        reopen: bool,
+    },
+    #[command(about = "Show tasks, contracts and claims")]
     Status,
 }
 
@@ -84,16 +111,35 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Action::Plan { example: true, .. } => {
+            print!("{EXAMPLE}");
+            Ok(())
+        }
+        Action::Plan { file, .. } => {
+            let file = file.context("pass the plan's file")?;
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("could not read {}", file.display()))?;
+            let plan: Plan = toml::from_str(&text)?;
+            for line in room.apply_plan(&plan)? {
+                println!("{line}");
+            }
+            println!("Plan loaded with {} tasks", plan.task.len());
+            Ok(())
+        }
+        Action::Scan { studio } => {
+            let found = scan::scan(&mut StudioClient::open(&studio)?)?;
+            println!("{} pieces on the map", room.replace_map(found)?);
+            Ok(())
+        }
+        Action::Accept { task } => room.accept(&task),
+        Action::SendBack {
+            task,
+            reason,
+            reopen,
+        } => room.send_back(&task, &reason, reopen),
         Action::Status => {
             println!("Room: {}", room.dir().display());
-            for claim in room.read()?.claims {
-                println!(
-                    "{}  {}  {}",
-                    claim.path,
-                    claim.owner,
-                    claim.task.unwrap_or_default()
-                );
-            }
+            println!("{}", briefing::status(&room.read()?));
             Ok(())
         }
     }
