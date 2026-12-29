@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clockText, eventAt, isWorking, localTime, spotOf, stepAt, taskAt } from '../src/data/clock';
+import { clockText, eventAt, isWorking, localTime, stepAt, taskAt } from '../src/data/clock';
 import { SampleSource } from '../src/data/sample';
 
 const task = (s: SampleSource, id: string) => s.room().tasks.find((t) => t.id === id)!;
@@ -24,7 +24,6 @@ describe('clock', () => {
     expect(eventAt(room, 28.8)?.kind).toBe('refused');
     expect(stepAt(room, 'noor', 20)).toBe('Laying the floor');
     expect(taskAt(room, 'kai', 20)).toBeUndefined();
-    expect(spotOf(room, 'kai', 20)).toEqual(room.agents[1].home);
     expect(isWorking(room, 'ren', 20)).toBe(true);
     expect(isWorking(room, 'ren', 32.6)).toBe(false);
   });
@@ -41,7 +40,7 @@ describe('sample room', () => {
     await s.send({ do: 'message', agent: 'noor', text: 'Thanks' });
     expect(calls).toBe(1);
     expect(s.room()).not.toBe(before);
-    expect(before.events).toHaveLength(13);
+    expect(before.events).toHaveLength(32);
   });
 
   it('pauses one agent without stopping the rest', async () => {
@@ -69,11 +68,11 @@ describe('sample room', () => {
     const s = new SampleSource();
     await s.send({ do: 'decide', need: 'coins', choice: 'back', reason: 'Two more by the dock' });
     expect(task(s, 'coins').state).toBe('doing');
-    expect(s.room().claims[0].to).toBeNull();
+    expect(s.room().touches.find((t) => t.part === 'Plaza')!.to).toBeNull();
     s.advance(2.1);
     expect(needs(s)).toContain('coins');
     await s.send({ do: 'decide', need: 'coins', choice: 'accept' });
-    expect(s.room().claims[0].to).toBe(s.now());
+    expect(s.room().touches.find((t) => t.part === 'Plaza')!.to).toBe(s.now());
     expect(stepAt(s.room(), 'ren', s.now())).toBe('Free');
   });
 

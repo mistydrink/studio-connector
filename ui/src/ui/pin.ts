@@ -1,9 +1,8 @@
-import type { Session } from '../session.svelte';
 import type { V3 } from '../world/math';
+import type { World } from '../world/world';
 
-export function pin(session: Session, at: () => V3, turned = false, tall = 0) {
+export function pin(w: World | null, at: () => V3, turned = false, tall = 0) {
   return (node: HTMLElement) => {
-    const w = session.world;
     if (!w?.ok) return;
     const place = () => {
       const spot = at();

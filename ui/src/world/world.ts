@@ -130,6 +130,7 @@ export class World {
   destroy() {
     this.dead = true;
     cancelAnimationFrame(this.raf);
+    this.gl?.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
   fly(to: Cam, life = 1.05) {

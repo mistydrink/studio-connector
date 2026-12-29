@@ -16,9 +16,8 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     if (!agent || !text.trim()) return;
-    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
     sending = true;
-    if (await session.tell(agent.id, text.trim(), [box.left + box.width / 2, box.top])) text = '';
+    if (await session.send({ do: 'message', agent: agent.id, text: text.trim() })) text = '';
     sending = false;
   }
 </script>
@@ -47,7 +46,7 @@
 {/if}
 
 <style>
-  aside { position: absolute; right: var(--edge); top: 88px; width: min(340px, calc(100vw - 2 * var(--edge))); max-height: calc(100vh - 330px); overflow: auto; padding: 18px 20px 20px; }
+  aside { flex: none; max-height: 68%; overflow: auto; padding: 18px 20px 20px; }
   .top { display: flex; align-items: center; justify-content: space-between; }
   .top .btn { margin: -6px -8px -6px 0; background: none; }
   h2 { margin: 2px 0 8px; font-size: 1.875rem; line-height: 2.125rem; }

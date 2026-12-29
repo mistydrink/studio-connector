@@ -1,24 +1,26 @@
 <script lang="ts">
   import { localTime, stepAt } from '../data/clock';
+  import { SHOP } from '../data/places';
   import type { Session } from '../session.svelte';
+  import type { TownView } from '../world/view.svelte';
   import Icon from './Icon.svelte';
   import { leave, receiveAsk, rise, sendAsk } from './motion';
   import { pin } from './pin';
 
-  let { session }: { session: Session } = $props();
+  let { session, view }: { session: Session; view: TownView } = $props();
 
   const HIGH: Record<string, number> = { noor: 84, ren: 40, misty: 30, kai: 24 };
   const room = $derived(session.room);
   const onMap = $derived(session.screen === 'map');
-  const shop = $derived(room.tasks.find((t) => t.id === room.window.task));
+  const shop = $derived(room.tasks.find((t) => t.id === SHOP.task));
   const shopTime = $derived(shop ? localTime(shop, session.at) : -1);
-  const windowOpen = $derived(onMap && shopTime >= room.window.from);
-  const placed = $derived(room.window.items.filter((i) => i.at <= shopTime).length);
+  const windowOpen = $derived(onMap && shopTime >= SHOP.from);
+  const placed = $derived(SHOP.items.filter((i) => i.at <= shopTime).length);
   const asks = $derived(new Map(session.live && session.isBoss ? room.needs.filter((n) => n.kind === 'review').map((n) => [n.agent, n.id]) : []));
 
   const status = (id: string) => (session.live && room.agents.find((a) => a.id === id)?.paused ? 'Paused' : stepAt(room, id, session.at));
   const shown = $derived(
-    room.agents.filter((a) => onMap || session.need?.agent === a.id || (session.need?.kind === 'stuck' && a.id === 'kai')),
+    room.agents.filter((a) => onMap || session.spot?.includes(a.id)),
   );
 </script>
 
@@ -34,15 +36,15 @@
 {/snippet}
 
 <div class="pins">
-  {#each session.scene.slabs as slab (slab.name)}
-    <div class="pin" {@attach pin(session, () => slab.spot, true)}>
+  {#each view.scene.slabs as slab (slab.name)}
+    <div class="pin" {@attach pin(view.world, () => slab.spot, true)}>
       <span class={["slab", { dark: slab.name === 'ShopServer' }]}>{slab.name}{#if slab.locked}<Icon name="lock" size={14} />{/if}</span>
     </div>
   {/each}
 
   {#each shown as agent, i (agent.id)}
     {const kai = $derived(agent.id === 'kai' && windowOpen)}
-    <div class={["pin", { front: session.picked === agent.id || asks.has(agent.id) }]} {@attach pin(session, () => session.world!.headOf(agent.id), false, kai ? 124 : 57)}>
+    <div class={["pin", { front: session.picked === agent.id || asks.has(agent.id) }]} {@attach pin(view.world, () => view.world!.headOf(agent.id), false, kai ? 124 : 57)}>
       <div class={["flag", { kai }]} style:--high="{HIGH[agent.id] ?? 36}px" in:rise|global={{ delay: 70 * i, y: 22, pop: true, scale: 0.8 }} out:leave={{ duration: 130 }}>
         <span class="stem"></span>
         <div class="tag">
@@ -53,7 +55,7 @@
         </div>
         {#if kai}
           <div class="window" in:rise={{ pop: true, scale: 0.7, y: 16 }} out:leave>
-            {#each room.window.items as item, n (item.name)}
+            {#each SHOP.items as item, n (item.name)}
               <span class="cell">
                 {#if n < placed}
                   <span class="item num" in:rise={{ pop: true, scale: 0.3, y: -18, tilt: n % 2 ? 14 : -14, duration: 290 }} out:leave={{ duration: 90, y: 0 }}>

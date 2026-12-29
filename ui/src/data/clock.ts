@@ -1,9 +1,9 @@
-import type { Minutes, Room, Spot, Task } from './types';
+import type { Minutes, Part, Room, Task } from './types';
 
 export function localTime(task: Task, at: Minutes): Minutes {
   if (!task.runs.length) return -1;
-  let t = task.runs[0].from > at ? -1 : task.path.length ? task.path[0].at : 0;
-  if (t < 0) return t;
+  if (task.runs[0].from > at) return -1;
+  let t = task.base;
   for (const run of task.runs) t += Math.max(0, Math.min(run.to ?? at, at) - run.from);
   return t;
 }
@@ -23,19 +23,16 @@ export function taskAt(room: Room, agent: string, at: Minutes): Task | undefined
   return best;
 }
 
-export function spotOf(room: Room, agent: string, at: Minutes): Spot {
-  const home = room.agents.find((a) => a.id === agent)?.home ?? [0, 0, 0];
-  const task = taskAt(room, agent, at);
-  if (!task) return home;
-  const t = localTime(task, at);
-  let spot = home;
-  for (const p of task.path) if (p.at <= t) spot = p.spot;
-  return spot;
-}
-
 export function isWorking(room: Room, agent: string, at: Minutes): boolean {
   const task = taskAt(room, agent, at);
   return !!task && task.runs.some((r) => r.from <= at && (r.to === null || at < r.to));
+}
+
+export function countAt(room: Room, part: Part, at: Minutes): number {
+  const task = part.count && room.tasks.find((t) => t.id === part.count!.task);
+  if (!task) return 0;
+  const t = localTime(task, at);
+  return part.count!.at.filter((x) => x <= t).length;
 }
 
 export function stepAt(room: Room, agent: string, at: Minutes): string {

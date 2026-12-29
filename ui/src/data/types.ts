@@ -1,13 +1,10 @@
 export type Minutes = number;
-export type Spot = [x: number, y: number, z: number];
-export type Box = [x0: number, y0: number, x1: number, y1: number];
 
 export interface Agent {
   id: string;
   tool: string;
   paused: boolean;
-  home: Spot;
-  shirt: string;
+  color: string;
   hair: string;
 }
 
@@ -39,25 +36,23 @@ export interface Task {
   card: Card;
   runs: Run[];
   doneAt: Minutes | null;
-  path: { at: Minutes; spot: Spot }[];
+  base: Minutes;
 }
 
-export interface Claim {
+export interface Part {
   id: string;
-  task: string;
-  box: Box;
-  from: Minutes;
-  to: Minutes | null;
+  name: string;
+  group: string;
+  locked?: boolean;
+  count?: { task: string; one: string; many: string; each: number; at: Minutes[] };
 }
 
-export type SpanKind = 'read' | 'edit' | 'test' | 'wait' | 'refused';
-
-export interface Span {
-  agent: string;
+export interface Touch {
+  task: string;
+  part: string;
   from: Minutes;
   to: Minutes | null;
-  kind: SpanKind;
-  text: string;
+  uses?: boolean;
 }
 
 export interface Step {
@@ -73,7 +68,9 @@ export interface RoomEvent {
   who: string;
   text: string;
   kind: EventKind;
-  spot?: Spot;
+  task?: string;
+  part?: string;
+  to?: string;
 }
 
 export interface Choice {
@@ -92,13 +89,7 @@ export interface Need {
   checks: string[];
   choices: Choice[];
   agent: string;
-  spot: Spot;
-}
-
-export interface ShopItem {
-  name: string;
-  price: number;
-  at: Minutes;
+  about: string[];
 }
 
 export interface Room {
@@ -110,12 +101,12 @@ export interface Room {
   playtest: string;
   agents: Agent[];
   tasks: Task[];
-  claims: Claim[];
-  spans: Span[];
+  groups: string[];
+  parts: Part[];
+  touches: Touch[];
   steps: Step[];
   events: RoomEvent[];
   needs: Need[];
-  window: { task: string; spot: Spot; from: Minutes; items: ShopItem[] };
 }
 
 export type Command =

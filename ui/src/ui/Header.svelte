@@ -3,6 +3,7 @@
   import Menu from './Menu.svelte';
   import { leave, rise } from './motion';
   import Roll from './Roll.svelte';
+  import Settings from './Settings.svelte';
 
   let { session }: { session: Session } = $props();
   const room = $derived(session.room);
@@ -50,6 +51,7 @@
         <button class="btn" in:rise={{ y: 0 }} onclick={() => session.send({ do: 'handOver', to: room.me })}>Take over</button>
       {/if}
     {/if}
+    <Settings {session} />
   </div>
 </header>
 
