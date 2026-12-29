@@ -58,7 +58,7 @@ fn tasks(room: &Room, agent: &str, lost: Option<&str>) -> Vec<String> {
             Some(reason) => format!(
                 "# Next\nYour area was taken while you were away: {reason}. Stop and tell the person you work for."
             ),
-            None => format!("# Next\n{}", next_step(room, &task.card)),
+            None => format!("# Next\n{}", next_step(room, task)),
         });
         return parts;
     }
@@ -116,11 +116,18 @@ pub fn started(room: &Room, task: &Task, news: &[Message]) -> String {
     if !news.is_empty() {
         parts.push(updates(news));
     }
-    parts.push(format!("# Next\n{}", next_step(room, &task.card)));
+    parts.push(format!("# Next\n{}", next_step(room, task)));
     parts.join("\n\n")
 }
 
-pub fn next_step(room: &Room, card: &Card) -> String {
+pub fn next_step(room: &Room, task: &Task) -> String {
+    let card = &task.card;
+    if let Some(person) = &task.waiting_for {
+        return format!(
+            "{person} has to say yes to this task first, and your edits are held until then. Tell the person you work for in one line that `studio-connector approve {0}` says yes and `studio-connector decline {0} \"why\"` says no, then call wait_for_go_ahead.",
+            card.id
+        );
+    }
     let publish = room.unmet(&card.publishes);
     if !publish.is_empty() {
         return format!(
@@ -226,6 +233,22 @@ fn team(room: &Room, agent: &str) -> Vec<String> {
 
 pub fn status(room: &Room) -> String {
     let mut lines = Vec::new();
+    if let Some(place) = &room.place {
+        lines.push(format!("Place {}  {}", place.name, place.id));
+    }
+    for person in &room.people {
+        lines.push(format!(
+            "Person {}{}  {}  {}",
+            person.name,
+            if person.host { " (host)" } else { "" },
+            if person.auto_accept {
+                "auto-accept"
+            } else {
+                "ask me first"
+            },
+            person.agents.join(", ")
+        ));
+    }
     for task in &room.tasks {
         let state = match task.state {
             TaskState::Open => "open",
@@ -239,6 +262,9 @@ pub fn status(room: &Room) -> String {
             task.card.id,
             owner.unwrap_or("nobody")
         ));
+        if let Some(person) = &task.waiting_for {
+            lines.push(format!("  Waiting for {person} to approve or decline it"));
+        }
         if !task.in_own_words.is_empty() {
             lines.push(format!("  Said back: {}", task.in_own_words));
         }

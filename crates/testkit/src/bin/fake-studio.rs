@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 struct Studio {
     file: PathBuf,
+    place: u64,
     scripts: Map<String, Value>,
 }
 
@@ -13,10 +14,12 @@ fn main() -> Result<()> {
     let file = PathBuf::from(
         std::env::args()
             .nth(1)
-            .context("usage: fake-studio <scripts.json>")?,
+            .context("usage: fake-studio <scripts.json> [place id]")?,
     );
+    let place = std::env::args().nth(2).map_or(Ok(0), |id| id.parse())?;
     let mut studio = Studio {
         file,
+        place,
         scripts: Map::new(),
     };
     let mut out = std::io::stdout();
@@ -131,6 +134,9 @@ impl Studio {
                     .map(|key| format!("Script|{key}"))
                     .collect();
                 Ok(format!("MAP~~{}~~END", rows.join("~~")))
+            }
+            "execute_luau" if text("code").contains("studio-connector place") => {
+                Ok(format!("PLACE~~{}~~Shop game~~END", self.place))
             }
             "execute_luau" => Ok("nil".into()),
             _ => bail!("Unknown tool {tool}"),

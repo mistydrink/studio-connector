@@ -10,7 +10,7 @@ The app sits between an agent and [Roblox Studio's built-in MCP server](https://
 cargo build --release
 ```
 
-The program is `target/release/studio-connector` (`studio-connector.exe` on Windows).
+The app is `target/release/studio-connector`, and `target/release/room-server` is the server for building with other people (both end in `.exe` on Windows).
 
 ## Connect an agent
 
@@ -61,6 +61,37 @@ It can also `claim` or `release` more, send a `message`, and read `team_updates`
 
 When a contract changes, everyone who builds on it is told, and work already handed in is reopened.
 
+## Build with other people
+
+Everyone needs the app, their own agent, and edit access to the same Team Create place. The game itself travels through Team Create. The room server only carries the brief, tasks, claims, contracts, messages and the activity log, never scripts or place files.
+
+One person opens the place in Studio and creates a room for it. The room only works in that place: edits in any other place are refused.
+
+```
+studio-connector create-room --name "Mo" --server https://rooms.example.com
+```
+
+It prints a join code and the command for the others:
+
+```
+studio-connector join ABCD-EFGH-JKLM --name "Sam" --server https://rooms.example.com
+```
+
+Restart your agent after creating or joining. Everybody's agents need different names. In a task card, `for` can name a person or one agent.
+
+- **Tasks from others.** When your agent takes a task someone else wrote, it waits until you run `studio-connector approve <task>` or `studio-connector decline <task> "why"`. `studio-connector status` shows what it says it will build. If they change the card later, you're asked again. To let it start right away, run `studio-connector incoming auto-accept`, and `incoming ask-first` to go back.
+- **Your own cards.** Each person loads their own plan file, and that only changes the cards they added. The person who added a task accepts it or sends it back.
+- **Losing the connection.** Reading keeps working and edits pause. The app reconnects by itself and picks up where it was. After two minutes without a connection, others can take over your tasks and claims, and your agent reads the briefing again when it's back.
+- **Who is in.** `studio-connector invite` shows the host the code, and `invite --new` replaces it. The host can `remove` someone, and anyone can `leave`.
+
+### Run a room server
+
+```
+room-server --listen 127.0.0.1:8787 --data rooms
+```
+
+It keeps each room in a folder under `--data`. To reach it from other networks, put it behind something that adds HTTPS: the app refuses plain `http://` except on your own PC or local network.
+
 ## Follow and review
 
 ```
@@ -94,8 +125,10 @@ Reading, searching and playtesting always pass. A change to the place is stopped
 | The task's own contract isn't published, or one it waits for isn't | All |
 | It names something another agent has claimed, or writes script source or clears a container while others hold claims | `execute_luau` |
 | It opens or closes a place | `open_place`, `close_place` |
+| Studio has another place open than the room's | All, and code run in a playtest |
+| You haven't said yes to the task yet, or the room server can't be reached | All |
 
-Without a plan, only other agents' claims and unread updates stop an edit.
+Without a plan, only the place, other agents' claims and unread updates stop an edit.
 
 The `execute_luau` check reads the code before it runs, so code that hides what it touches, or changes something nobody has claimed, can still get through. The Studio plugin will catch that by comparing real changes to claims.
 
@@ -124,6 +157,7 @@ Open one empty test place first: each run replaces `ServerScriptService.ShopServ
 ## Layout
 
 - `crates/connector`: the app
+- `crates/room-server`: the server that keeps rooms for people on different PCs
 - `crates/testkit`: a fake Studio and a fake agent for tests
 - `ui`: the interface
 

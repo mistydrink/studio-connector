@@ -1,5 +1,8 @@
+use crate::client::all_text;
+use crate::link::Link;
 use crate::policy::{self, Refusal};
 use crate::room::{Message, RoomStore, after};
+use crate::scan::{PLACE_CODE, open_place};
 use crate::{briefing, studio, tools};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -33,6 +36,13 @@ enum Pending {
     ListTools,
     CallTool,
     Create { path: String, class: String },
+    Place(Value),
+}
+
+struct Waiting {
+    id: Value,
+    tool: String,
+    deadline: Instant,
 }
 
 struct Proxy<W: Write> {
@@ -41,7 +51,8 @@ struct Proxy<W: Write> {
     to_agent: W,
     to_studio: Option<ChildStdin>,
     pending: HashMap<String, (Value, Pending)>,
-    waiting: Vec<(Value, Instant)>,
+    waiting: Vec<Waiting>,
+    probes: u64,
     briefed: bool,
     renewed: Option<Instant>,
 }
@@ -80,6 +91,7 @@ where
         to_studio: child.stdin.take(),
         pending: HashMap::new(),
         waiting: Vec::new(),
+        probes: 0,
         briefed: false,
         renewed: None,
     };
@@ -165,29 +177,86 @@ impl<W: Write> Proxy<W> {
                         self.answer_ours(id, &tool, &params["arguments"])
                     });
                 }
-                if let Some((outcome, refusal)) = self.check(&tool, &params["arguments"]) {
-                    self.log(&tool, outcome, &refusal.target);
-                    return match id {
-                        Some(id) => self.refuse(id, refusal),
-                        None => Ok(()),
-                    };
+                if self.room.place().is_some() && policy::needs_place(&tool) {
+                    return self.ask_place(message);
                 }
-                let word = |key: &str| params["arguments"][key].as_str().unwrap_or("").to_string();
-                let (path, class) = (word("file_path"), word("className"));
-                self.log(&tool, "passed", &path);
-                Some(if tool == "multi_edit" && !class.is_empty() {
-                    Pending::Create { path, class }
-                } else {
-                    Pending::CallTool
-                })
+                return self.call_tool(message);
+            }
+            Some("notifications/cancelled") => {
+                let cancelled = &message["params"]["requestId"];
+                self.pending.retain(|_, (_, kind)| {
+                    !matches!(kind, Pending::Place(parked) if parked["id"] == *cancelled)
+                });
+                None
             }
             _ => None,
         };
+        self.pass_on(id, kind, &message)
+    }
+
+    /// Asks Studio which place is open, and keeps the call back until the answer is there.
+    fn ask_place(&mut self, message: Value) -> Result<()> {
+        self.probes += 1;
+        let id = Value::from(format!("studio-connector-place-{}", self.probes));
+        let given = &message["params"]["arguments"];
+        let mut arguments = json!({
+            "code": PLACE_CODE,
+            "datamodel_type": given["datamodel_type"].as_str().unwrap_or("Edit"),
+        });
+        if let Some(studio) = given.get("studio_id") {
+            arguments["studio_id"] = studio.clone();
+        }
+        let probe = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "execute_luau", "arguments": arguments}});
+        self.pass_on(Some(id), Some(Pending::Place(message)), &probe)
+    }
+
+    fn on_place(&mut self, message: Value, answer: &Value) -> Result<()> {
+        let open = open_place(&all_text(&answer["result"]));
+        let Some(wanted) = self.room.place() else {
+            return self.call_tool(message);
+        };
+        if open.as_ref().is_some_and(|open| open.id == wanted.id) {
+            return self.call_tool(message);
+        }
+        let open = open.map(|open| format!("{}, {}", open.name, open.id));
+        let refusal = policy::wrong_place(wanted, open.as_deref());
+        let tool = message["params"]["name"].as_str().unwrap_or("").to_string();
+        self.log(&tool, "refused", "another place");
+        match message.get("id") {
+            Some(id) => self.refuse(id.clone(), refusal),
+            None => Ok(()),
+        }
+    }
+
+    fn call_tool(&mut self, message: Value) -> Result<()> {
+        let id = message.get("id").filter(|id| !id.is_null()).cloned();
+        let params = &message["params"];
+        let tool = params["name"].as_str().unwrap_or("").to_string();
+        if let Some((outcome, refusal)) = self.check(&tool, &params["arguments"]) {
+            self.log(&tool, outcome, &refusal.target);
+            return match id {
+                Some(id) => self.refuse(id, refusal),
+                None => Ok(()),
+            };
+        }
+        let word = |key: &str| params["arguments"][key].as_str().unwrap_or("").to_string();
+        let (path, class) = (word("file_path"), word("className"));
+        self.log(&tool, "passed", &path);
+        let kind = if tool == "multi_edit" && !class.is_empty() {
+            Pending::Create { path, class }
+        } else {
+            Pending::CallTool
+        };
+        self.pass_on(id, Some(kind), &message)
+    }
+
+    fn pass_on(&mut self, id: Option<Value>, kind: Option<Pending>, message: &Value) -> Result<()> {
         if let (Some(id), Some(kind)) = (id, kind) {
             self.pending.insert(id.to_string(), (id, kind));
         }
         let studio = self.to_studio.as_mut().context("Studio is closed")?;
-        if write_line(studio, &message).is_err() {
+        if write_line(studio, message).is_err() {
             eprintln!("studio-connector: Studio's MCP server is not accepting calls");
         }
         Ok(())
@@ -199,6 +268,9 @@ impl<W: Write> Proxy<W> {
         }
         let room = match self.room.read() {
             Ok(room) => room,
+            Err(error) if self.room.link().is_some() => {
+                return Some(("held", policy::unreachable(&error)));
+            }
             Err(error) => return Some(("refused", policy::unreadable(&error))),
         };
         if let Some(stop) = policy::before(tool, self.briefed, &room) {
@@ -214,6 +286,9 @@ impl<W: Write> Proxy<W> {
     }
 
     fn renew(&mut self) {
+        if self.room.link().is_some_and(Link::was_away) {
+            self.briefed = false;
+        }
         if self
             .renewed
             .is_some_and(|last| last.elapsed() < RENEW_EVERY)
@@ -227,8 +302,12 @@ impl<W: Write> Proxy<W> {
     }
 
     fn answer_ours(&mut self, id: Value, tool: &str, arguments: &Value) -> Result<()> {
-        if tool == tools::WAIT {
-            self.waiting.push((id, Instant::now() + LONGEST_WAIT));
+        if matches!(tool, tools::WAIT | tools::WAIT_YES) {
+            self.waiting.push(Waiting {
+                id,
+                tool: tool.to_string(),
+                deadline: Instant::now() + LONGEST_WAIT,
+            });
             return self.answer_waiting();
         }
         let answer = tools::answer(&self.room, &self.agent, tool, arguments);
@@ -237,17 +316,23 @@ impl<W: Write> Proxy<W> {
     }
 
     fn answer_waiting(&mut self) -> Result<()> {
-        for (id, deadline) in std::mem::take(&mut self.waiting) {
-            let answer = match tools::check_wait(&self.room, &self.agent) {
+        for wait in std::mem::take(&mut self.waiting) {
+            let offline = self.room.link().is_some_and(|link| !link.is_online());
+            let checked = if offline {
+                Ok(None)
+            } else {
+                tools::check_wait(&self.room, &self.agent, &wait.tool)
+            };
+            let answer = match checked {
                 Ok(Some(text)) => Ok(text),
-                Ok(None) if Instant::now() < deadline => {
-                    self.waiting.push((id, deadline));
+                Ok(None) if Instant::now() < wait.deadline => {
+                    self.waiting.push(wait);
                     continue;
                 }
-                Ok(None) => tools::still_waiting(&self.room, &self.agent),
+                Ok(None) => tools::still_waiting(&self.room, &self.agent, &wait.tool),
                 Err(error) => Err(error),
             };
-            self.finish_ours(id, tools::WAIT, answer, "")?;
+            self.finish_ours(wait.id, &wait.tool, answer, "")?;
         }
         Ok(())
     }
@@ -291,8 +376,12 @@ impl<W: Write> Proxy<W> {
         let answers = message.get("method").is_none();
         let id = message.get("id").filter(|_| answers).map(Value::to_string);
         let kind = id.and_then(|id| self.pending.remove(&id));
+        if let Some((_, Pending::Place(parked))) = kind {
+            return self.on_place(parked, &message);
+        }
         if let (Some((_, kind)), Some(result)) = (kind, message.get_mut("result")) {
             match kind {
+                Pending::Place(_) => {}
                 Pending::Initialize => add_instructions(result),
                 Pending::ListTools => adjust_tools(result),
                 Pending::CallTool => self.add_messages(result),
@@ -319,17 +408,20 @@ impl<W: Write> Proxy<W> {
     }
 
     fn note_on_map(&self, path: &str, class: &str) {
-        let noted = self.room.update(|room| {
-            room.note_on_map(path, class, "");
-            Ok(())
-        });
-        if let Err(error) = noted {
+        if let Err(error) = self.room.note_on_map(&self.agent, path, class) {
             eprintln!("studio-connector: could not update the map: {error:#}");
         }
     }
 
     fn fail_pending(&mut self) -> Result<()> {
-        let waiting: Vec<_> = self.pending.drain().map(|(_, (id, _))| id).collect();
+        let waiting: Vec<_> = self
+            .pending
+            .drain()
+            .filter_map(|(_, (id, kind))| match kind {
+                Pending::Place(parked) => parked.get("id").cloned(),
+                _ => Some(id),
+            })
+            .collect();
         waiting.into_iter().try_for_each(|id| {
             self.send_agent(&json!({
                 "jsonrpc": "2.0", "id": id,

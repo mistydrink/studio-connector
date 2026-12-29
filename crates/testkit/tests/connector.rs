@@ -60,7 +60,7 @@ fn calls_pass_through_to_studio() {
     let instructions = hello["instructions"].as_str().unwrap();
     assert!(instructions.contains("Studio Connector") && instructions.contains("Fake Studio"));
     let tools = agent.request("tools/list", json!({})).unwrap();
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 19);
     assert!(tools["tools"][0].get("outputSchema").is_none());
     let done = agent
         .call(
@@ -140,7 +140,7 @@ fn a_message_is_added_to_the_next_result_once() {
     let game = Game::new();
     let (mut agent, _, _) = game.agent("b");
     game.room
-        .say("a", None, "Use BuyItem(itemId, amount, currency)")
+        .say(Some("a"), None, "Use BuyItem(itemId, amount, currency)")
         .unwrap();
     let first = agent.call("list_roblox_studios", json!({})).unwrap();
     assert!(all_text(&first).contains("BuyItem(itemId, amount, currency)"));
@@ -182,7 +182,7 @@ fn a_stopped_studio_is_reported() {
 fn an_edit_is_held_until_updates_are_read() {
     let game = Game::new();
     game.room
-        .say("a", None, "BuyItem needs a currency")
+        .say(Some("a"), None, "BuyItem needs a currency")
         .unwrap();
     let (mut agent, _, _) = game.agent("b");
     let change = edit("StarterGui.ShopWindow", "false", "true");

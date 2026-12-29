@@ -1,5 +1,5 @@
 use crate::path::InstancePath;
-use crate::room::{Claim, Message, Room, RoomStore, after};
+use crate::room::{Claim, Message, Room, after};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -75,6 +75,8 @@ pub struct Task {
     pub in_own_words: String,
     pub notes: Vec<String>,
     pub proof: String,
+    pub added_by: Option<String>,
+    pub waiting_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,11 +95,11 @@ pub struct MapEntry {
     pub purpose: String,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Plan {
-    pub brief: String,
-    pub rules: Vec<String>,
+    pub brief: Option<String>,
+    pub rules: Option<Vec<String>>,
     pub task: Vec<Card>,
 }
 
@@ -133,7 +135,8 @@ impl Room {
 
     pub fn is_free_for(&self, task: &Task, agent: &str) -> bool {
         let assigned = task.card.assigned.as_deref();
-        assigned.is_none_or(|name| name == agent)
+        let person = self.person_of(agent).map(|person| &*person.name);
+        assigned.is_none_or(|name| name == agent || Some(name) == person)
             && match task.state {
                 TaskState::Open => true,
                 TaskState::Started => {
@@ -172,7 +175,7 @@ impl Room {
         messages.split_off(messages.len().saturating_sub(KEPT_UPDATES))
     }
 
-    fn position(&self, id: &str) -> Result<usize> {
+    pub(crate) fn position(&self, id: &str) -> Result<usize> {
         self.tasks
             .iter()
             .position(|task| task.card.id.eq_ignore_ascii_case(id.trim()))
@@ -203,7 +206,7 @@ impl Room {
         })
     }
 
-    fn drop_claims(&mut self, id: &str) {
+    pub(crate) fn drop_claims(&mut self, id: &str) {
         self.claims
             .retain(|claim| !(claim.leased && claim.task.as_deref() == Some(id)));
     }
@@ -235,283 +238,333 @@ impl Room {
     }
 }
 
-impl RoomStore {
-    pub fn apply_plan(&self, plan: &Plan) -> Result<Vec<String>> {
-        self.update(|room| {
-            check_plan(plan, room)?;
-            let mut report = Vec::new();
-            if !room.brief.is_empty() && room.brief != plan.brief.trim() {
-                room.post(
-                    "the plan",
-                    None,
-                    &format!("The brief changed. It is now: {}", plan.brief.trim()),
-                );
-            }
-            room.brief = plan.brief.trim().to_string();
-            if !room.rules.is_empty() && room.rules != plan.rules {
-                room.post(
-                    "the plan",
-                    None,
-                    &format!("The rules changed. They are now: {}", plan.rules.join(" / ")),
-                );
-            }
-            room.rules = plan.rules.clone();
-
-            let mut tasks = Vec::new();
-            for card in &plan.task {
-                let old = room.tasks.iter().position(|task| task.card.id == card.id);
-                let mut task = old.map(|at| room.tasks.remove(at)).unwrap_or_default();
-                let working = matches!(task.state, TaskState::Started | TaskState::Review);
-                if working && task.card != *card {
-                    if task.card.area != card.area || !card.missing().is_empty() {
-                        bail!(
-                            "{} is being worked on, so its where can't change and it can't have empty fields. Take it back first with send-back --reopen",
-                            card.id
-                        );
-                    }
-                    room.post(
-                        "the plan",
-                        task.owner.clone(),
-                        &format!(
-                            "Your task card \"{}\" changed. Call get_briefing to read it.",
-                            card.id
-                        ),
-                    );
-                }
-                task.card = card.clone();
-                tasks.push(task);
-                let missing = card.missing();
-                if !missing.is_empty() {
-                    report.push(format!(
-                        "{} can't start yet, fill in: {}",
-                        card.id,
-                        missing.join(", ")
-                    ));
-                }
-            }
-            if let Some(busy) = room
-                .tasks
+impl Room {
+    pub(crate) fn apply_plan(&mut self, plan: &Plan, person: Option<&str>) -> Result<Vec<String>> {
+        let room = self;
+        let (own, others): (Vec<_>, Vec<_>) = std::mem::take(&mut room.tasks)
+            .into_iter()
+            .partition(|task| person.is_none() || task.added_by.as_deref() == person);
+        for task in &others {
+            if let Some(card) = plan
+                .task
                 .iter()
-                .find(|task| matches!(task.state, TaskState::Started | TaskState::Review))
+                .find(|card| card.id.eq_ignore_ascii_case(&task.card.id))
             {
                 bail!(
-                    "{} is being worked on, so it can't be left out of the plan",
-                    busy.card.id
+                    "{} is a card {} added. Give yours another id",
+                    card.id,
+                    task.added_by.as_deref().unwrap_or("someone else")
                 );
             }
-            room.tasks = tasks;
-            Ok(report)
-        })
+        }
+        let cards: Vec<_> = others
+            .iter()
+            .map(|task| &task.card)
+            .chain(&plan.task)
+            .collect();
+        check_plan(&cards, room)?;
+        room.tasks = own;
+        let mut report = Vec::new();
+        if let Some(brief) = plan.brief.as_deref().map(str::trim) {
+            if !room.brief.is_empty() && room.brief != brief {
+                let news = format!("The brief changed. It is now: {brief}");
+                room.post("the plan", None, &news);
+            }
+            room.brief = brief.to_string();
+        }
+        if let Some(rules) = &plan.rules {
+            if !room.rules.is_empty() && room.rules != *rules {
+                let news = format!("The rules changed. They are now: {}", rules.join(" / "));
+                room.post("the plan", None, &news);
+            }
+            room.rules.clone_from(rules);
+        }
+
+        let mut tasks = Vec::new();
+        for card in &plan.task {
+            let old = room.tasks.iter().position(|task| task.card.id == card.id);
+            let mut task = old.map(|at| room.tasks.remove(at)).unwrap_or_default();
+            let working = matches!(task.state, TaskState::Started | TaskState::Review);
+            if working && task.card != *card {
+                if task.card.area != card.area || !card.missing().is_empty() {
+                    bail!(
+                        "{} is being worked on, so its where can't change and it can't have empty fields. Take it back first with send-back --reopen",
+                        card.id
+                    );
+                }
+                room.post(
+                    "the plan",
+                    task.owner.clone(),
+                    &format!(
+                        "Your task card \"{}\" changed. Call get_briefing to read it.",
+                        card.id
+                    ),
+                );
+                let owner = task.owner.as_deref().unwrap_or_default();
+                task.waiting_for = room.must_ask(owner, person);
+            }
+            task.card = card.clone();
+            task.added_by = person.map(str::to_string);
+            tasks.push(task);
+            let missing = card.missing();
+            if !missing.is_empty() {
+                report.push(format!(
+                    "{} can't start yet, fill in: {}",
+                    card.id,
+                    missing.join(", ")
+                ));
+            }
+        }
+        if let Some(busy) = room
+            .tasks
+            .iter()
+            .find(|task| matches!(task.state, TaskState::Started | TaskState::Review))
+        {
+            bail!(
+                "{} is being worked on, so it can't be left out of the plan",
+                busy.card.id
+            );
+        }
+        room.tasks = others;
+        room.tasks.extend(tasks);
+        Ok(report)
     }
 
-    pub fn start_task(&self, agent: &str, id: &str, in_own_words: &str) -> Result<Vec<Message>> {
+    pub(crate) fn start_task(
+        &mut self,
+        agent: &str,
+        id: &str,
+        in_own_words: &str,
+    ) -> Result<Vec<Message>> {
         if in_own_words.split_whitespace().count() < 5 {
             bail!(
                 "say the task back in one or two sentences of your own, so your team can see you understood it"
             );
         }
-        self.update(|room| {
-            let at = room.position(id)?;
-            if let Some(current) = room.task_of(agent).filter(|t| t.card.id != room.tasks[at].card.id)
-            {
-                bail!(
-                    "you are still on \"{}\". Finish it or give it back with release first",
-                    current.card.id
-                );
-            }
-            let task = room.tasks[at].clone();
-            if !room.is_free_for(&task, agent) {
-                bail!(
-                    "\"{}\" is {}. Pick another task, or stop and tell the person you work for",
-                    task.card.id,
-                    match (task.state, &task.owner, &task.card.assigned) {
-                        (TaskState::Done, ..) => "already done".to_string(),
-                        (_, Some(owner), _) => format!("taken by {owner}"),
-                        (_, _, Some(name)) => format!("meant for {name}"),
-                        _ => "not free".to_string(),
-                    }
-                );
-            }
-            let missing = task.card.missing();
-            if !missing.is_empty() {
-                bail!(
-                    "\"{}\" can't start because its card is not filled in: {}. Tell the person you work for",
-                    task.card.id,
-                    missing.join(", ")
-                );
-            }
-            if task.owner.as_deref() != Some(agent) {
-                room.drop_claims(&task.card.id);
-            }
-            room.claim_area(&task.card.id, &task.card.area, agent)?;
-            let task = &mut room.tasks[at];
-            task.state = TaskState::Started;
-            task.owner = Some(agent.to_string());
-            task.in_own_words = in_own_words.trim().to_string();
-            Ok(room.open_messages(agent))
-        })
-    }
-
-    pub fn brief_agent(&self, agent: &str) -> Result<(Room, Vec<Message>, Option<String>)> {
-        self.update(|room| {
-            let mut lost = None;
-            if let Some(card) = room.task_of(agent).map(|task| task.card.clone()) {
-                lost = room
-                    .clone()
-                    .claim_area(&card.id, &card.area, agent)
-                    .err()
-                    .map(|error| error.to_string());
-                if lost.is_none() {
-                    room.claim_area(&card.id, &card.area, agent)?;
+        let room = self;
+        let at = room.position(id)?;
+        if let Some(current) = room
+            .task_of(agent)
+            .filter(|t| t.card.id != room.tasks[at].card.id)
+        {
+            bail!(
+                "you are still on \"{}\". Finish it or give it back with release first",
+                current.card.id
+            );
+        }
+        let task = room.tasks[at].clone();
+        if !room.is_free_for(&task, agent) {
+            bail!(
+                "\"{}\" is {}. Pick another task, or stop and tell the person you work for",
+                task.card.id,
+                match (task.state, &task.owner, &task.card.assigned) {
+                    (TaskState::Done, ..) => "already done".to_string(),
+                    (_, Some(owner), _) => format!("taken by {owner}"),
+                    (_, _, Some(name)) => format!("meant for {name}"),
+                    _ => "not free".to_string(),
                 }
+            );
+        }
+        let missing = task.card.missing();
+        if !missing.is_empty() {
+            bail!(
+                "\"{}\" can't start because its card is not filled in: {}. Tell the person you work for",
+                task.card.id,
+                missing.join(", ")
+            );
+        }
+        let waiting_for = if task.owner.as_deref() == Some(agent) {
+            task.waiting_for
+        } else {
+            room.drop_claims(&task.card.id);
+            room.must_ask(agent, task.added_by.as_deref())
+        };
+        room.claim_area(&task.card.id, &task.card.area, agent)?;
+        let task = &mut room.tasks[at];
+        task.state = TaskState::Started;
+        task.owner = Some(agent.to_string());
+        task.in_own_words = in_own_words.trim().to_string();
+        task.waiting_for = waiting_for;
+        Ok(room.open_messages(agent))
+    }
+
+    pub(crate) fn brief_agent(
+        &mut self,
+        agent: &str,
+    ) -> Result<(Room, Vec<Message>, Option<String>)> {
+        let room = self;
+        let mut lost = None;
+        if let Some(card) = room.task_of(agent).map(|task| task.card.clone()) {
+            lost = room
+                .clone()
+                .claim_area(&card.id, &card.area, agent)
+                .err()
+                .map(|error| error.to_string());
+            if lost.is_none() {
+                room.claim_area(&card.id, &card.area, agent)?;
             }
-            let messages = room.open_messages(agent);
-            Ok((room.clone(), messages, lost))
+        }
+        let messages = room.open_messages(agent);
+        Ok((room.clone(), messages, lost))
+    }
+
+    pub(crate) fn claim_more(&mut self, agent: &str, path: &str) -> Result<()> {
+        let room = self;
+        room.check_go_ahead(agent)?;
+        let task = room.task_of(agent).map(|task| task.card.id.clone());
+        if task.is_none() && room.has_plan() {
+            room.own_task(agent)?;
+        }
+        room.add_claim(Claim {
+            path: path.trim().to_string(),
+            owner: agent.to_string(),
+            task,
+            leased: true,
         })
     }
 
-    pub fn claim_more(&self, agent: &str, path: &str) -> Result<()> {
-        self.update(|room| {
-            let task = room.task_of(agent).map(|task| task.card.id.clone());
-            if task.is_none() && room.has_plan() {
-                room.own_task(agent)?;
-            }
-            room.add_claim(Claim {
-                path: path.trim().to_string(),
-                owner: agent.to_string(),
-                task,
-                leased: true,
-            })
-        })
+    pub(crate) fn give_back(&mut self, agent: &str) -> Result<String> {
+        let room = self;
+        let task = room.own_task(agent)?;
+        task.state = TaskState::Open;
+        task.owner = None;
+        task.waiting_for = None;
+        let id = task.card.id.clone();
+        room.drop_claims(&id);
+        Ok(id)
     }
 
-    pub fn give_back(&self, agent: &str) -> Result<String> {
-        self.update(|room| {
-            let task = room.own_task(agent)?;
-            task.state = TaskState::Open;
-            task.owner = None;
-            let id = task.card.id.clone();
-            room.drop_claims(&id);
-            Ok(id)
-        })
+    fn check_go_ahead(&self, agent: &str) -> Result<()> {
+        if let Some(task) = self.task_of(agent)
+            && let Some(person) = &task.waiting_for
+        {
+            bail!(
+                "{person} hasn't said yes to \"{}\" yet. Call wait_for_go_ahead",
+                task.card.id
+            );
+        }
+        Ok(())
     }
 
-    pub fn publish_contract(&self, agent: &str, name: &str, text: &str) -> Result<PublishReport> {
+    pub(crate) fn publish_contract(
+        &mut self,
+        agent: &str,
+        name: &str,
+        text: &str,
+    ) -> Result<PublishReport> {
         let name = contract_name(name).to_string();
         if name.is_empty() || text.trim().is_empty() {
             bail!("a contract needs a name, such as BuyItem, and a text that says how to use it");
         }
-        self.update(|room| {
-            let mine = match room.publisher(&name) {
-                Some(task) => task.owner.as_deref() == Some(agent),
-                None => {
-                    room.own_task(agent)?;
-                    room.contract(&name).is_none_or(|old| old.owner == agent)
-                }
-            };
-            if !mine {
-                bail!("{name} belongs to someone else. Ask them for the change with message");
+        let room = self;
+        room.check_go_ahead(agent)?;
+        let mine = match room.publisher(&name) {
+            Some(task) => task.owner.as_deref() == Some(agent),
+            None => {
+                room.own_task(agent)?;
+                room.contract(&name).is_none_or(|old| old.owner == agent)
             }
-            let text = text.trim().to_string();
-            let old = room.contract(&name).cloned();
-            if old.as_ref().is_some_and(|old| old.text == text) {
-                return Ok(PublishReport {
-                    version: old.map_or(1, |old| old.version),
-                    ..Default::default()
-                });
-            }
-            let version = old.map_or(1, |old| old.version + 1);
-            room.contracts.retain(|old| !same_name(&old.name, &name));
-            room.contracts.push(Contract {
-                name: name.clone(),
-                owner: agent.to_string(),
-                text: text.clone(),
-                version,
-            });
-            let news = if version == 1 {
-                format!("The contract {name} is published: {text}")
-            } else {
-                format!("The contract {name} changed (version {version}). It is now: {text}")
-            };
-            let mut report = PublishReport {
-                version,
+        };
+        if !mine {
+            bail!("{name} belongs to someone else. Ask them for the change with message");
+        }
+        let text = text.trim().to_string();
+        let old = room.contract(&name).cloned();
+        if old.as_ref().is_some_and(|old| old.text == text) {
+            return Ok(PublishReport {
+                version: old.map_or(1, |old| old.version),
                 ..Default::default()
+            });
+        }
+        let version = old.map_or(1, |old| old.version + 1);
+        room.contracts.retain(|old| !same_name(&old.name, &name));
+        room.contracts.push(Contract {
+            name: name.clone(),
+            owner: agent.to_string(),
+            text: text.clone(),
+            version,
+        });
+        let news = if version == 1 {
+            format!("The contract {name} is published: {text}")
+        } else {
+            format!("The contract {name} changed (version {version}). It is now: {text}")
+        };
+        let mut report = PublishReport {
+            version,
+            ..Default::default()
+        };
+        let mut told = Vec::new();
+        for task in &mut room.tasks {
+            let Some(owner) = task.owner.clone().filter(|owner| owner != agent) else {
+                continue;
             };
-            let mut told = Vec::new();
-            for task in &mut room.tasks {
-                let Some(owner) = task.owner.clone().filter(|owner| owner != agent) else {
-                    continue;
-                };
-                if !task.card.needs(&name) {
+            if !task.card.needs(&name) {
+                continue;
+            }
+            match task.state {
+                TaskState::Started => {}
+                TaskState::Review => {
+                    task.state = TaskState::Started;
+                    task.notes.push(format!(
+                        "Reopened: {name} changed to version {version} after this was handed in."
+                    ));
+                    report.reopened.push(task.card.id.clone());
+                }
+                TaskState::Done => {
+                    report.accepted.push(task.card.id.clone());
                     continue;
                 }
-                match task.state {
-                    TaskState::Started => {}
-                    TaskState::Review => {
-                        task.state = TaskState::Started;
-                        task.notes.push(format!(
-                            "Reopened: {name} changed to version {version} after this was handed in."
-                        ));
-                        report.reopened.push(task.card.id.clone());
-                    }
-                    TaskState::Done => {
-                        report.accepted.push(task.card.id.clone());
-                        continue;
-                    }
-                    TaskState::Open => continue,
-                }
-                told.push(owner);
+                TaskState::Open => continue,
             }
-            for owner in told {
-                room.post(agent, Some(owner), &news);
-            }
-            Ok(report)
-        })
+            told.push(owner);
+        }
+        for owner in told {
+            room.post(agent, Some(owner), &news);
+        }
+        Ok(report)
     }
 
-    pub fn message(&self, from: &str, to: Option<&str>, text: &str) -> Result<()> {
+    pub(crate) fn message(&mut self, from: &str, to: Option<&str>, text: &str) -> Result<()> {
         if text.trim().is_empty() {
             bail!("the message is empty");
         }
-        self.update(|room| {
-            let known: BTreeSet<String> = room
-                .agents
-                .keys()
-                .cloned()
-                .chain(room.claims.iter().map(|claim| claim.owner.clone()))
-                .chain(room.tasks.iter().filter_map(|task| task.owner.clone()))
-                .chain(
-                    room.tasks
-                        .iter()
-                        .filter_map(|task| task.card.assigned.clone()),
-                )
-                .collect();
-            if let Some(name) = to.filter(|name| !known.contains(*name)) {
-                let names: Vec<_> = known.iter().map(String::as_str).collect();
-                bail!(
-                    "nobody here is called {name}. The names are: {}",
-                    names.join(", ")
-                );
-            }
-            room.post(from, to.map(str::to_string), text.trim());
-            Ok(())
-        })
+        let room = self;
+        let known: BTreeSet<String> = room
+            .agents
+            .keys()
+            .cloned()
+            .chain(room.claims.iter().map(|claim| claim.owner.clone()))
+            .chain(room.tasks.iter().filter_map(|task| task.owner.clone()))
+            .chain(
+                room.tasks
+                    .iter()
+                    .filter_map(|task| task.card.assigned.clone()),
+            )
+            .collect();
+        if let Some(name) = to.filter(|name| !known.contains(*name)) {
+            let names: Vec<_> = known.iter().map(String::as_str).collect();
+            bail!(
+                "nobody here is called {name}. The names are: {}",
+                names.join(", ")
+            );
+        }
+        room.post(from, to.map(str::to_string), text.trim());
+        Ok(())
     }
 
-    pub fn save_progress(&self, agent: &str, note: &str) -> Result<()> {
+    pub(crate) fn save_progress(&mut self, agent: &str, note: &str) -> Result<()> {
         if note.trim().is_empty() {
             bail!("the note is empty");
         }
-        self.update(|room| {
-            let notes = &mut room.own_task(agent)?.notes;
-            notes.push(note.trim().to_string());
-            notes.drain(..notes.len().saturating_sub(KEPT_NOTES));
-            Ok(())
-        })
+        let room = self;
+        let notes = &mut room.own_task(agent)?.notes;
+        notes.push(note.trim().to_string());
+        notes.drain(..notes.len().saturating_sub(KEPT_NOTES));
+        Ok(())
     }
 
-    pub fn finish_task(
-        &self,
+    pub(crate) fn finish_task(
+        &mut self,
         agent: &str,
         proof: &str,
         pieces: &[(String, String)],
@@ -519,108 +572,127 @@ impl RoomStore {
         if proof.trim().is_empty() {
             bail!("say how you checked each part of \"Done when\", with the output you saw");
         }
-        self.update(|room| {
-            if !after(room, &room.read, agent).is_empty() {
-                bail!("there are team updates you haven't read, and they can affect your work. Call team_updates, fix what needs it, then finish");
-            }
-            let card = room.own_task(agent)?.card.clone();
-            let unpublished = room.unmet(&card.publishes);
-            if !unpublished.is_empty() {
-                bail!("publish these contracts first: {}", unpublished.join(", "));
-            }
-            let waiting = room.unmet(card.waits_for.as_deref().unwrap_or_default());
-            if !waiting.is_empty() {
-                bail!(
-                    "this task needs contracts that aren't published yet: {}. Call wait_for_contracts",
-                    waiting.join(", ")
-                );
-            }
-            for (path, purpose) in pieces {
-                room.note_on_map(path, "", purpose);
-            }
-            let task = room.own_task(agent)?;
-            task.state = TaskState::Review;
-            task.proof = proof.trim().to_string();
-            Ok(card.id)
-        })
+        let room = self;
+        if !after(room, &room.read, agent).is_empty() {
+            bail!(
+                "there are team updates you haven't read, and they can affect your work. Call team_updates, fix what needs it, then finish"
+            );
+        }
+        room.check_go_ahead(agent)?;
+        let card = room.own_task(agent)?.card.clone();
+        let unpublished = room.unmet(&card.publishes);
+        if !unpublished.is_empty() {
+            bail!("publish these contracts first: {}", unpublished.join(", "));
+        }
+        let waiting = room.unmet(card.waits_for.as_deref().unwrap_or_default());
+        if !waiting.is_empty() {
+            bail!(
+                "this task needs contracts that aren't published yet: {}. Call wait_for_contracts",
+                waiting.join(", ")
+            );
+        }
+        for (path, purpose) in pieces {
+            room.note_on_map(path, "", purpose);
+        }
+        let task = room.own_task(agent)?;
+        task.state = TaskState::Review;
+        task.proof = proof.trim().to_string();
+        Ok(card.id)
     }
 
-    pub fn accept(&self, id: &str) -> Result<()> {
-        self.update(|room| {
-            let at = room.position(id)?;
-            let task = &mut room.tasks[at];
-            if task.state != TaskState::Review {
-                bail!("{} has not been handed in", task.card.id);
-            }
-            task.state = TaskState::Done;
-            let (id, owner) = (task.card.id.clone(), task.owner.clone());
+    fn check_reviewer(&self, at: usize, person: Option<&str>) -> Result<()> {
+        let task = &self.tasks[at];
+        match (person, task.added_by.as_deref()) {
+            (Some(person), Some(added_by)) if person != added_by => bail!(
+                "{added_by} added {}, so {added_by} reviews it",
+                task.card.id
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn accept(&mut self, id: &str, person: Option<&str>) -> Result<()> {
+        let room = self;
+        let at = room.position(id)?;
+        room.check_reviewer(at, person)?;
+        let task = &mut room.tasks[at];
+        if task.state != TaskState::Review {
+            bail!("{} has not been handed in", task.card.id);
+        }
+        task.state = TaskState::Done;
+        let (id, owner) = (task.card.id.clone(), task.owner.clone());
+        room.drop_claims(&id);
+        room.post(
+            "the reviewer",
+            owner,
+            &format!("\"{id}\" was accepted. Its area is free again."),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn send_back(
+        &mut self,
+        id: &str,
+        reason: &str,
+        reopen: bool,
+        person: Option<&str>,
+    ) -> Result<()> {
+        let room = self;
+        let at = room.position(id)?;
+        room.check_reviewer(at, person)?;
+        let task = &mut room.tasks[at];
+        if task.state == TaskState::Open {
+            bail!("{} has not been started", task.card.id);
+        }
+        let (id, owner) = (task.card.id.clone(), task.owner.clone());
+        task.notes.push(format!("Sent back: {reason}"));
+        if reopen {
+            task.state = TaskState::Open;
+            task.owner = None;
+            task.waiting_for = None;
             room.drop_claims(&id);
             room.post(
                 "the reviewer",
                 owner,
-                &format!("\"{id}\" was accepted. Its area is free again."),
+                &format!("\"{id}\" was taken back, so stop working on it: {reason}"),
             );
-            Ok(())
-        })
+        } else {
+            task.state = TaskState::Started;
+            room.post(
+                "the reviewer",
+                owner,
+                &format!("\"{id}\" was sent back: {reason}"),
+            );
+        }
+        Ok(())
     }
 
-    pub fn send_back(&self, id: &str, reason: &str, reopen: bool) -> Result<()> {
-        self.update(|room| {
-            let at = room.position(id)?;
-            let task = &mut room.tasks[at];
-            if task.state == TaskState::Open {
-                bail!("{} has not been started", task.card.id);
-            }
-            let (id, owner) = (task.card.id.clone(), task.owner.clone());
-            task.notes.push(format!("Sent back: {reason}"));
-            if reopen {
-                task.state = TaskState::Open;
-                task.owner = None;
-                room.drop_claims(&id);
-                room.post(
-                    "the reviewer",
-                    owner,
-                    &format!("\"{id}\" was taken back, so stop working on it: {reason}"),
-                );
-            } else {
-                task.state = TaskState::Started;
-                room.post(
-                    "the reviewer",
-                    owner,
-                    &format!("\"{id}\" was sent back: {reason}"),
-                );
-            }
-            Ok(())
-        })
-    }
-
-    pub fn replace_map(&self, found: Vec<MapEntry>) -> Result<usize> {
-        self.update(|room| {
-            let old = std::mem::take(&mut room.map);
-            for entry in found {
-                let path = InstancePath::parse(&entry.path);
-                let purpose = old
-                    .iter()
-                    .find(|old| InstancePath::parse(&old.path) == path)
-                    .map(|old| old.purpose.clone())
-                    .unwrap_or_default();
-                room.map.push(MapEntry { purpose, ..entry });
-            }
-            Ok(room.map.len())
-        })
+    pub(crate) fn replace_map(&mut self, found: Vec<MapEntry>) -> Result<usize> {
+        let room = self;
+        let old = std::mem::take(&mut room.map);
+        for entry in found {
+            let path = InstancePath::parse(&entry.path);
+            let purpose = old
+                .iter()
+                .find(|old| InstancePath::parse(&old.path) == path)
+                .map(|old| old.purpose.clone())
+                .unwrap_or_default();
+            room.map.push(MapEntry { purpose, ..entry });
+        }
+        Ok(room.map.len())
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PublishReport {
     pub version: u64,
     pub reopened: Vec<String>,
     pub accepted: Vec<String>,
 }
 
-fn check_plan(plan: &Plan, room: &Room) -> Result<()> {
+fn check_plan(cards: &[&Card], room: &Room) -> Result<()> {
     let mut ids = BTreeSet::new();
-    for card in &plan.task {
+    for card in cards {
         if card.id.trim().is_empty() {
             bail!("every task needs an id");
         }
@@ -628,7 +700,7 @@ fn check_plan(plan: &Plan, room: &Room) -> Result<()> {
             bail!("two tasks are called {}", card.id);
         }
         for name in &card.publishes {
-            let others = plan.task.iter().filter(|other| other.publishes(name));
+            let others = cards.iter().filter(|other| other.publishes(name));
             if others.count() > 1 {
                 bail!("more than one task publishes {name}");
             }
@@ -637,7 +709,7 @@ fn check_plan(plan: &Plan, room: &Room) -> Result<()> {
             if card.publishes(name) {
                 bail!("{} waits for {name}, which it publishes itself", card.id);
             }
-            let published = plan.task.iter().any(|other| other.publishes(name));
+            let published = cards.iter().any(|other| other.publishes(name));
             if !published && room.contract(name).is_none() {
                 bail!(
                     "{} waits for {name}, but no task lists it under publishes",
@@ -648,13 +720,12 @@ fn check_plan(plan: &Plan, room: &Room) -> Result<()> {
     }
     let mut done: BTreeSet<&str> = BTreeSet::new();
     loop {
-        let ready: Vec<_> = plan
-            .task
+        let ready: Vec<_> = cards
             .iter()
             .filter(|card| !done.contains(&*card.id))
             .filter(|card| {
                 card.waits_for.iter().flatten().all(|name| {
-                    plan.task
+                    cards
                         .iter()
                         .find(|other| other.publishes(name))
                         .is_none_or(|other| done.contains(&*other.id))
@@ -667,8 +738,7 @@ fn check_plan(plan: &Plan, room: &Room) -> Result<()> {
         }
         done.extend(ready);
     }
-    let stuck: Vec<_> = plan
-        .task
+    let stuck: Vec<_> = cards
         .iter()
         .map(|card| &*card.id)
         .filter(|id| !done.contains(id))
@@ -682,6 +752,7 @@ fn check_plan(plan: &Plan, room: &Room) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::room::RoomStore;
 
     const PLAN: &str = r#"
         brief = "A shop game"

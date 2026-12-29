@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/connector", "crates/testkit"]
+members = ["crates/connector", "crates/room-server", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,10 +10,18 @@ repository = "https://github.com/mistydrink/studio-connector"
 
 [workspace.dependencies]
 anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
 regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 toml = "1"
 studio-connector = { path = "crates/connector" }
+room-server = { path = "crates/room-server" }

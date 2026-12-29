@@ -101,7 +101,7 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
 
     let room = RoomStore::new(dir.join("room"));
     room.claim(SERVER, "Agent A", Some("Shop server".into()))?;
-    room.say("Agent A", Some("Agent B".into()), NEWS)?;
+    room.say(Some("Agent A"), Some("Agent B".into()), NEWS)?;
 
     let finished = ask(
         cli.client,

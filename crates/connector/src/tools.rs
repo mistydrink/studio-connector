@@ -1,16 +1,18 @@
 use crate::briefing;
-use crate::room::RoomStore;
+use crate::room::{Room, RoomStore};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 pub const GET_BRIEFING: &str = "get_briefing";
 pub const TEAM_UPDATES: &str = "team_updates";
 pub const WAIT: &str = "wait_for_contracts";
+pub const WAIT_YES: &str = "wait_for_go_ahead";
 
 const NAMES: &[&str] = &[
     GET_BRIEFING,
     "start_task",
     WAIT,
+    WAIT_YES,
     "claim",
     "release",
     "publish_contract",
@@ -111,8 +113,11 @@ pub fn answer(room: &RoomStore, agent: &str, tool: &str, arguments: &Value) -> R
     }
 }
 
-pub fn check_wait(room: &RoomStore, agent: &str) -> Result<Option<String>> {
-    let now = room.read()?;
+pub fn check_wait(room: &RoomStore, agent: &str, tool: &str) -> Result<Option<String>> {
+    let now = room.peek()?;
+    if tool == WAIT_YES {
+        return check_go_ahead(room, &now, agent);
+    }
     let task = now
         .task_of(agent)
         .context("you haven't started a task. Call get_briefing, then start_task")?;
@@ -127,15 +132,42 @@ pub fn check_wait(room: &RoomStore, agent: &str) -> Result<Option<String>> {
     if !news.is_empty() {
         parts.push(briefing::updates(&news));
     }
-    parts.push(format!(
-        "# Next\n{}",
-        briefing::next_step(&room, &task.card)
-    ));
+    parts.push(format!("# Next\n{}", briefing::next_step(&room, task)));
     Ok(Some(parts.join("\n\n")))
 }
 
-pub fn still_waiting(room: &RoomStore, agent: &str) -> Result<String> {
-    let room = room.read()?;
+fn check_go_ahead(room: &RoomStore, now: &Room, agent: &str) -> Result<Option<String>> {
+    if now
+        .task_of(agent)
+        .is_some_and(|task| task.waiting_for.is_some())
+    {
+        return Ok(None);
+    }
+    let (room, news, _) = room.brief_agent(agent)?;
+    let mut parts = Vec::new();
+    if !news.is_empty() {
+        parts.push(briefing::updates(&news));
+    }
+    parts.push(match room.task_of(agent) {
+        Some(task) => format!("# Next\n{}", briefing::next_step(&room, task)),
+        None => "You have no task now. If you were told no, stop and tell the person you work for."
+            .into(),
+    });
+    Ok(Some(parts.join("\n\n")))
+}
+
+pub fn still_waiting(room: &RoomStore, agent: &str, tool: &str) -> Result<String> {
+    let room = room.peek()?;
+    if tool == WAIT_YES {
+        let task = room.task_of(agent).context("you haven't started a task")?;
+        return Ok(format!(
+            "{} hasn't answered yet. Call wait_for_go_ahead again. After three tries, stop and tell the person you work for to run `studio-connector approve {}` and then tell you to go on.",
+            task.waiting_for
+                .as_deref()
+                .unwrap_or("The person you work for"),
+            task.card.id
+        ));
+    }
     let names = room
         .task_of(agent)
         .and_then(|task| task.card.waits_for.as_deref())
@@ -188,6 +220,13 @@ pub fn list() -> Vec<Value> {
         tool(
             WAIT,
             "Waits up to 45 seconds until the contracts your task waits for are published, then returns them. Call it again if they aren't there yet.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            WAIT_YES,
+            "Waits up to 45 seconds until the person you work for says yes or no to the task you started. Only needed when start_task or get_briefing says so.",
             json!({}),
             &[],
             true,

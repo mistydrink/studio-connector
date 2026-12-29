@@ -1,5 +1,6 @@
 use crate::briefing;
 use crate::path::InstancePath;
+use crate::people::Place;
 use crate::room::{Claim, Room};
 use regex::Regex;
 use serde_json::Value;
@@ -60,6 +61,12 @@ pub fn is_harmless(tool: &str) -> bool {
     HARMLESS.contains(&tool)
 }
 
+/// Calls that act on the game, so they have to be in the room's place. That includes code in a
+/// playtest, which can write to the game's saved data.
+pub fn needs_place(tool: &str) -> bool {
+    !is_harmless(tool) && !matches!(tool, "open_place" | "close_place")
+}
+
 pub fn changes_place(tool: &str, arguments: &Value) -> bool {
     let in_playtest = matches!(text(arguments, "datamodel_type"), "Client" | "Server");
     !is_harmless(tool) && !(tool == "execute_luau" && in_playtest)
@@ -89,10 +96,10 @@ pub fn check(tool: &str, arguments: &Value, agent: &str, claims: &[Claim]) -> Op
 }
 
 pub fn before(tool: &str, briefed: bool, room: &Room) -> Option<(&'static str, Refusal)> {
-    if !room.has_plan() {
+    if !room.has_plan() && room.place.is_none() {
         return None;
     }
-    if !briefed {
+    if !briefed && room.has_plan() {
         return Some((
             "held",
             stop(
@@ -159,7 +166,8 @@ pub fn check_area(
     }
     match task {
         Some(task) => {
-            let unmet = !room.unmet(&task.card.publishes).is_empty()
+            let unmet = task.waiting_for.is_some()
+                || !room.unmet(&task.card.publishes).is_empty()
                 || !room
                     .unmet(task.card.waits_for.as_deref().unwrap_or_default())
                     .is_empty();
@@ -168,7 +176,7 @@ pub fn check_area(
                     "held",
                     stop(&format!(
                         "Held by Studio Connector. Nothing was changed. {}",
-                        briefing::next_step(room, &task.card)
+                        briefing::next_step(room, task)
                     )),
                 )
             })
@@ -180,6 +188,28 @@ pub fn check_area(
             )
         }),
     }
+}
+
+pub fn unreachable(error: &anyhow::Error) -> Refusal {
+    stop(&format!(
+        "Held by Studio Connector. Nothing was changed. The team's room can't be reached, so edits \
+         are paused ({error:#}). It reconnects by itself and your task stays yours for two minutes. \
+         You can keep reading. Send this edit again in a moment. If it's still held after three \
+         tries, stop and tell the person you work for."
+    ))
+}
+
+pub fn wrong_place(wanted: &Place, open: Option<&str>) -> Refusal {
+    let seen = match open {
+        Some(open) => format!("this Studio has another place open ({open})"),
+        None => "the app could not check which place this Studio has open".into(),
+    };
+    stop(&format!(
+        "Refused by Studio Connector. Nothing was changed. Your team's room is for the place \
+         \"{}\" ({}), and {seen}. Don't work around this. Use list_roblox_studios to find the Studio \
+         that has the right place, or tell the person you work for to open it.",
+        wanted.name, wanted.id
+    ))
 }
 
 fn stop(reason: &str) -> Refusal {

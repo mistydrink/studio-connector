@@ -1,8 +1,12 @@
 pub mod briefing;
 pub mod client;
+pub mod link;
 pub mod memory;
+pub mod ops;
 pub mod path;
+pub mod people;
 pub mod policy;
+pub mod protocol;
 pub mod proxy;
 pub mod room;
 pub mod scan;

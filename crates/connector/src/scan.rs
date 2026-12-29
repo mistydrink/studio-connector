@@ -1,5 +1,6 @@
 use crate::client::StudioClient;
 use crate::memory::MapEntry;
+use crate::people::Place;
 use anyhow::{Context, Result};
 use serde_json::json;
 
@@ -24,6 +25,25 @@ for _, name in services do
 end
 return "MAP~~" .. table.concat(found, "~~") .. "~~END"
 "#;
+
+pub const PLACE_CODE: &str = r#"-- studio-connector place
+return "PLACE~~" .. string.format("%d", game.PlaceId) .. "~~" .. game.Name .. "~~END""#;
+
+/// The place in Studio's answer to `PLACE_CODE`. A place that was never published has id 0.
+pub fn open_place(answer: &str) -> Option<Place> {
+    let (_, rest) = answer.split_once("PLACE~~")?;
+    let (id, rest) = rest.split_once("~~")?;
+    let (name, _) = rest.split_once(END)?;
+    Some(Place {
+        id: id.parse().ok()?,
+        name: name.to_string(),
+    })
+}
+
+pub fn read_place(studio: &mut StudioClient) -> Result<Place> {
+    let answer = studio.call("execute_luau", json!({"code": PLACE_CODE}))?;
+    open_place(&answer).with_context(|| format!("Studio didn't say which place is open: {answer}"))
+}
 
 pub fn scan(studio: &mut StudioClient) -> Result<Vec<MapEntry>> {
     let answer = studio.call("execute_luau", json!({"code": CODE}))?;
