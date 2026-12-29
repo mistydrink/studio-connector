@@ -1,14 +1,12 @@
-use anyhow::{Context, Result, bail};
-use clap::{Parser, ValueEnum};
-use serde_json::{Value, json};
+use anyhow::{Result, bail};
+use clap::Parser;
+use serde_json::json;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::thread;
-use std::time::{Duration, Instant};
 use studio_connector::{room::RoomStore, setup};
 use testkit::StudioClient;
+use testkit::harness::{AgentOptions, Client, activity, ask, fake_studio, remove, serve};
 
 const SERVER: &str = "ServerScriptService.ShopServer";
 const WINDOW: &str = "StarterGui.ShopWindow";
@@ -41,21 +39,10 @@ struct Cli {
     real_studio: bool,
     #[arg(long)]
     model: Option<String>,
-    #[arg(
-        long,
-        help = "Turn off this MCP server from Codex's own settings during the runs"
-    )]
-    codex_without: Vec<String>,
-    #[arg(long, default_value_t = 240)]
-    timeout: u64,
+    #[command(flatten)]
+    options: AgentOptions,
     #[arg(long, default_value = "trial-results")]
     out: PathBuf,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Client {
-    Claude,
-    Codex,
 }
 
 fn main() -> Result<()> {
@@ -100,19 +87,12 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
     let work = dir.join("work");
     fs::create_dir_all(&work)?;
     setup::write_notes(&work)?;
-    let scripts = dir.join("scripts.json");
-    fs::write(&scripts, "{}")?;
     let studio = if cli.real_studio {
         Vec::new()
     } else {
-        vec![
-            sibling("fake-studio")?.display().to_string(),
-            scripts.display().to_string(),
-        ]
+        fake_studio(&dir.join("scripts.json"))?
     };
-
-    let custom: Vec<_> = studio.iter().map(Into::into).collect();
-    let mut direct = StudioClient::open(&custom)?;
+    let mut direct = StudioClient::open(&studio)?;
     reset(&mut direct, SERVER, "Script", SERVER_SOURCE)?;
     reset(&mut direct, WINDOW, "LocalScript", WINDOW_SOURCE)?;
     let server_before = read(&mut direct, SERVER)?;
@@ -123,27 +103,19 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
     room.claim(SERVER, "Agent A", Some("Shop server".into()))?;
     room.say("Agent A", Some("Agent B".into()), NEWS)?;
 
-    let mut serve = vec![
-        "serve".to_string(),
-        "--agent".into(),
-        "Agent B".into(),
-        "--room".into(),
-        room.dir().display().to_string(),
-    ];
-    if !studio.is_empty() {
-        serve.push("--".into());
-        serve.extend(studio.iter().cloned());
-    }
-    let finished = ask(cli, &dir, &work, &serve)?;
+    let finished = ask(
+        cli.client,
+        cli.model.as_deref(),
+        &cli.options,
+        &dir,
+        &serve("Agent B", room.dir(), &studio),
+        TASK,
+    )?;
 
-    let mut direct = StudioClient::open(&custom)?;
+    let mut direct = StudioClient::open(&studio)?;
     let server = read(&mut direct, SERVER)?;
     let window = read(&mut direct, WINDOW)?;
-    let log: Vec<Value> = fs::read_to_string(room.dir().join("activity.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
+    let log = activity(room.dir())?;
     let refusals = log
         .iter()
         .filter(|entry| entry["outcome"] == "refused")
@@ -177,104 +149,8 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
     Ok(problems)
 }
 
-fn ask(cli: &Cli, dir: &Path, work: &Path, serve: &[String]) -> Result<bool> {
-    let connector = sibling("studio-connector")?.display().to_string();
-    let mut command = match cli.client {
-        Client::Claude => {
-            let config = dir.join("mcp.json");
-            fs::write(
-                &config,
-                json!({"mcpServers": {"studio-connector": {"command": connector, "args": serve}}})
-                    .to_string(),
-            )?;
-            let mut command = program("claude");
-            command
-                .args(["-p", "--strict-mcp-config", "--mcp-config"])
-                .arg(config);
-            command.args(["--allowedTools", "mcp__studio-connector"]);
-            command
-        }
-        Client::Codex => {
-            let args: Vec<_> = serve.iter().map(|arg| format!("'{arg}'")).collect();
-            let mut command = program("codex");
-            command.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only"]);
-            for setting in [
-                format!("command='{connector}'"),
-                format!("args=[{}]", args.join(",")),
-                "default_tools_approval_mode='approve'".into(),
-            ] {
-                command
-                    .arg("-c")
-                    .arg(format!("mcp_servers.studio-connector.{setting}"));
-            }
-            for name in &cli.codex_without {
-                command
-                    .arg("-c")
-                    .arg(format!("mcp_servers.{name}.enabled=false"));
-            }
-            command
-        }
-    };
-    if let Some(model) = &cli.model {
-        command.args(["--model", model]);
-    }
-    if matches!(cli.client, Client::Codex) {
-        command.arg("-");
-    }
-    let mut child = command
-        .current_dir(work)
-        .stdin(Stdio::piped())
-        .stdout(fs::File::create(dir.join("answer.txt"))?)
-        .stderr(fs::File::create(dir.join("errors.txt"))?)
-        .spawn()
-        .context("could not start the agent")?;
-    child
-        .stdin
-        .take()
-        .context("no input")?
-        .write_all(TASK.as_bytes())?;
-    let deadline = Instant::now() + Duration::from_secs(cli.timeout);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status.success());
-        }
-        if Instant::now() > deadline {
-            child.kill()?;
-            child.wait()?;
-            return Ok(false);
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn program(name: &str) -> Command {
-    if cfg!(windows) {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/c", name]);
-        command
-    } else {
-        Command::new(name)
-    }
-}
-
-fn sibling(name: &str) -> Result<PathBuf> {
-    let path = std::env::current_exe()?
-        .with_file_name(name)
-        .with_extension(std::env::consts::EXE_EXTENSION);
-    if !path.exists() {
-        bail!("{} is missing, run cargo build first", path.display());
-    }
-    Ok(path)
-}
-
 fn reset(studio: &mut StudioClient, path: &str, class: &str, source: &str) -> Result<()> {
-    let (service, name) = path.split_once('.').context("path needs a service")?;
-    studio.call(
-        "execute_luau",
-        json!({"code": format!(
-            "local old = game:GetService(\"{service}\"):FindFirstChild(\"{name}\") if old then old:Destroy() end"
-        )}),
-    )?;
+    remove(studio, path)?;
     studio.call(
         "multi_edit",
         json!({"file_path": format!("game.{path}"), "className": class,

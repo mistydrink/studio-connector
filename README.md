@@ -111,6 +111,16 @@ target/debug/trial --client codex --out results-codex
 
 This uses a fake Studio. Add `--real-studio` to use Roblox Studio, with one empty test place open: each run replaces `ServerScriptService.ShopServer` and `StarterGui.ShopWindow`. If Codex also has a direct Roblox Studio server, add `--codex-without Roblox_Studio` to turn it off during the runs.
 
+## Phase 2 test
+
+Two agents start at the same moment from one plan: one builds a shop's server script, the other its window. They choose how the parts connect through a contract. Then the test plays the game once and presses the buttons with the mouse. A run passes when purchases take the right coins, a purchase without enough coins is refused with a message, and the window shows it all.
+
+```
+target/debug/trial-together --real-studio --server claude --window codex --timeout 900 --out results-together
+```
+
+Open one empty test place first: each run replaces `ServerScriptService.ShopServer`, `ReplicatedStorage.ShopRemotes` and `StarterGui.Shop`. Without `--real-studio` it uses the fake Studio, which can't play the game, so only the building is checked.
+
 ## Layout
 
 - `crates/connector`: the app

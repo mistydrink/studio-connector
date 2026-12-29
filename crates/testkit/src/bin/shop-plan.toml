@@ -1,0 +1,36 @@
+brief = """
+A small shop game. Players join with a few coins and spend them on items in a shop window.
+The goal right now is a working shop. The place is an empty baseplate, and two agents build it at the same time: one makes the server, one makes the window.
+"""
+
+rules = [
+	"The server decides prices and checks every purchase. The window only asks.",
+	"Don't start a playtest. The two parts get tested together once both are handed in.",
+	"The place already has a Baseplate. Leave it as it is.",
+]
+
+[[task]]
+id = "shop-server"
+make = "The shop's server side, selling Sword for 10 coins, Shield for 25 and Potion for 5"
+why = "Players need somewhere to spend coins"
+where = ["ServerScriptService.ShopServer", "ReplicatedStorage.ShopRemotes"]
+uses = []
+looks_like = "none"
+done_when = "Every player starts with the number attribute Coins = 30 on their Player. Buying takes the price off Coins and adds 1 to the number attribute Owned_Sword, Owned_Shield or Owned_Potion on their Player. Without enough coins nothing changes and the player can be told why. A player who was already in the game when the script started works too."
+dont_touch = ["StarterGui"]
+waits_for = []
+publishes = ["Shop"]
+for = "Server agent"
+
+[[task]]
+id = "shop-window"
+make = "The shop window, where players buy one Sword, Shield or Potion per press"
+why = "Players need to see what they can buy and how many coins are left"
+where = ["StarterGui.Shop"]
+uses = ["Shop"]
+looks_like = "A ScreenGui called Shop, open from the start, with a dark panel, rounded corners and one row per item with its name and price"
+done_when = "While playing, the window has TextButtons named Buy_Sword, Buy_Shield and Buy_Potion that each buy one, a TextLabel named Coins that shows the coins left, and a TextLabel named Message that is empty until a purchase is refused and then says why. No part covers a button."
+dont_touch = ["ServerScriptService", "ReplicatedStorage"]
+waits_for = ["Shop"]
+publishes = []
+for = "Window agent"
