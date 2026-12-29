@@ -105,15 +105,18 @@ impl Team {
     }
 
     fn agent_in(&self, room: &RoomStore, name: &str, place: u64) -> Agent {
+        let (from, to) = self.pipes(room, name, place);
+        McpClient::connect("fake-agent", from, to).unwrap().0
+    }
+
+    fn pipes(&self, room: &RoomStore, name: &str, place: u64) -> (PipeReader, PipeWriter) {
         let (connector_in, agent_out) = pipe().unwrap();
         let (agent_in, connector_out) = pipe().unwrap();
         let mut studio = Command::new(env!("CARGO_BIN_EXE_fake-studio"));
         studio.arg(self.file()).arg(place.to_string());
         let (name, room) = (name.to_string(), RoomStore::open(room.dir()).unwrap());
         thread::spawn(move || proxy::run(&name, room, connector_in, connector_out, studio));
-        McpClient::connect("fake-agent", agent_in, agent_out)
-            .unwrap()
-            .0
+        (agent_in, agent_out)
     }
 
     fn agent(&self, room: &RoomStore, name: &str) -> Agent {
@@ -286,6 +289,32 @@ fn edits_stop_in_another_place() {
     assert_eq!(team.script("StarterGui.ShopWindow"), "local open = false");
     let mut right = team.agent(&team.mo, "Claude");
     use_tool(&mut right, "multi_edit", change);
+}
+
+#[test]
+fn agents_on_the_newer_protocol_can_edit() {
+    let team = Team::new();
+    let (from, to) = team.pipes(&team.mo, "Claude", PLACE);
+    let (mut agent, hello) = McpClient::discover("fake-agent", from, to).unwrap();
+    let instructions = hello["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Studio Connector") && instructions.contains("Fake Studio"));
+    let change = edit("StarterGui.ShopWindow", "false", "true");
+    use_tool(&mut agent, "multi_edit", change.clone());
+    assert_eq!(team.script("StarterGui.ShopWindow"), "local open = true");
+    let briefing = agent.call("get_briefing", json!({})).unwrap();
+    assert_eq!(briefing["resultType"], "complete");
+
+    agent
+        .send(
+            &json!({"jsonrpc": "2.0", "id": "bare", "method": "tools/call",
+            "params": {"name": "multi_edit", "arguments": change}}),
+        )
+        .unwrap();
+    let held = agent.receive().unwrap();
+    assert!(
+        all_text(&held["result"]).contains("_meta is missing"),
+        "{held}"
+    );
 }
 
 #[test]

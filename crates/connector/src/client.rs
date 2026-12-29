@@ -11,6 +11,7 @@ pub struct McpClient<R: Read, W: Write> {
     from: BufReader<R>,
     to: W,
     next: u64,
+    meta: Option<Value>,
 }
 
 impl<R: Read, W: Write> McpClient<R, W> {
@@ -19,12 +20,29 @@ impl<R: Read, W: Write> McpClient<R, W> {
             from: BufReader::new(from),
             to,
             next: 1,
+            meta: None,
         };
         let hello = client.request(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+        Ok((client, hello))
+    }
+
+    /// Connects the way MCP 2026-07-28 does: no handshake, and `_meta` on every request.
+    pub fn discover(name: &str, from: R, to: W) -> Result<(Self, Value)> {
+        let mut client = Self {
+            from: BufReader::new(from),
+            to,
+            next: 1,
+            meta: Some(json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": name, "version": env!("CARGO_PKG_VERSION")},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            })),
+        };
+        let hello = client.request("server/discover", json!({}))?;
         Ok((client, hello))
     }
 
@@ -42,7 +60,10 @@ impl<R: Read, W: Write> McpClient<R, W> {
         Ok(serde_json::from_str(&line)?)
     }
 
-    pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub fn request(&mut self, method: &str, mut params: Value) -> Result<Value> {
+        if let Some(meta) = &self.meta {
+            params["_meta"] = meta.clone();
+        }
         let id = self.next;
         self.next += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;

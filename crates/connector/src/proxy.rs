@@ -20,6 +20,7 @@ its area. Edits outside it, or in parts someone else has claimed, are refused: l
 Teammates post updates about shared pieces. Read them with team_updates when an edit is held, and \
 build to what they say, even when a script doesn't show the change yet.";
 
+const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const RENEW_EVERY: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 const LONGEST_WAIT: Duration = Duration::from_secs(45);
@@ -53,6 +54,7 @@ struct Proxy<W: Write> {
     pending: HashMap<String, (Value, Pending)>,
     waiting: Vec<Waiting>,
     probes: u64,
+    typed_results: bool,
     briefed: bool,
     renewed: Option<Instant>,
 }
@@ -92,6 +94,7 @@ where
         pending: HashMap::new(),
         waiting: Vec::new(),
         probes: 0,
+        typed_results: false,
         briefed: false,
         renewed: None,
     };
@@ -166,8 +169,9 @@ impl<W: Write> Proxy<W> {
 
     fn request(&mut self, message: Value) -> Result<()> {
         let id = message.get("id").filter(|id| !id.is_null()).cloned();
+        self.typed_results |= message["params"]["_meta"].get(PROTOCOL_VERSION).is_some();
         let kind = match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => Some(Pending::Initialize),
+            Some("initialize" | "server/discover") => Some(Pending::Initialize),
             Some("tools/list") => Some(Pending::ListTools),
             Some("tools/call") => {
                 let params = &message["params"];
@@ -206,23 +210,36 @@ impl<W: Write> Proxy<W> {
         if let Some(studio) = given.get("studio_id") {
             arguments["studio_id"] = studio.clone();
         }
-        let probe = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        let mut probe = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "execute_luau", "arguments": arguments}});
+        // Since MCP 2026-07-28 every request says which version it speaks.
+        if let Some(mut meta) = message["params"].get("_meta").cloned() {
+            if let Some(meta) = meta.as_object_mut() {
+                meta.remove("progressToken");
+            }
+            probe["params"]["_meta"] = meta;
+        }
         self.pass_on(Some(id), Some(Pending::Place(message)), &probe)
     }
 
     fn on_place(&mut self, message: Value, answer: &Value) -> Result<()> {
-        let open = open_place(&all_text(&answer["result"]));
+        let said = match answer["error"]["message"].as_str() {
+            Some(error) => error.to_string(),
+            None => all_text(&answer["result"]),
+        };
+        let open = open_place(&said);
         let Some(wanted) = self.room.place() else {
             return self.call_tool(message);
         };
         if open.as_ref().is_some_and(|open| open.id == wanted.id) {
             return self.call_tool(message);
         }
-        let open = open.map(|open| format!("{}, {}", open.name, open.id));
-        let refusal = policy::wrong_place(wanted, open.as_deref());
+        let (refusal, outcome) = match open {
+            Some(open) => (policy::wrong_place(wanted, &open), "another place"),
+            None => (policy::unknown_place(&said), "place not known"),
+        };
         let tool = message["params"]["name"].as_str().unwrap_or("").to_string();
-        self.log(&tool, "refused", "another place");
+        self.log(&tool, "refused", outcome);
         match message.get("id") {
             Some(id) => self.refuse(id.clone(), refusal),
             None => Ok(()),
@@ -347,9 +364,8 @@ impl<W: Write> Proxy<W> {
         let failed = answer.is_err();
         self.log(tool, if failed { "failed" } else { "done" }, detail);
         let text = answer.unwrap_or_else(|error| format!("Not done: {error:#}."));
-        self.send_agent(&json!({"jsonrpc": "2.0", "id": id, "result": {
-            "content": [{"type": "text", "text": text}], "isError": failed,
-        }}))
+        let result = json!({"content": [{"type": "text", "text": text}], "isError": failed});
+        self.answer_agent(id, result)
     }
 
     fn refuse(&mut self, id: Value, refusal: Refusal) -> Result<()> {
@@ -358,7 +374,7 @@ impl<W: Write> Proxy<W> {
             "isError": true,
         });
         self.add_messages(&mut result);
-        self.send_agent(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        self.answer_agent(id, result)
     }
 
     fn on_studio_line(&mut self, line: &str) -> Result<()> {
@@ -428,6 +444,13 @@ impl<W: Write> Proxy<W> {
                 "error": {"code": -32000, "message": "Roblox Studio's MCP server stopped. Check that Studio is open."},
             }))
         })
+    }
+
+    fn answer_agent(&mut self, id: Value, mut result: Value) -> Result<()> {
+        if self.typed_results {
+            result["resultType"] = "complete".into();
+        }
+        self.send_agent(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }
 
     fn send_agent(&mut self, message: &Value) -> Result<()> {

@@ -23,12 +23,24 @@ fn main() -> Result<()> {
         scripts: Map::new(),
     };
     let mut out = std::io::stdout();
+    let mut handshake = false;
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
         let Some(id) = message.get("id") else {
             continue;
         };
-        let reply = match message["method"].as_str() {
+        let method = message["method"].as_str();
+        handshake |= method == Some("initialize");
+        let version = &message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"];
+        let reply = match method {
+            _ if !handshake && version.is_null() => json!({"error": {"code": -32602,
+                "message": "request _meta is missing or has malformed required fields"}}),
+            Some("server/discover") => json!({"result": {
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}},
+                "instructions": "Fake Studio",
+                "resultType": "complete",
+            }}),
             Some("initialize") => json!({"result": {
                 "protocolVersion": message["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},

@@ -199,16 +199,23 @@ pub fn unreachable(error: &anyhow::Error) -> Refusal {
     ))
 }
 
-pub fn wrong_place(wanted: &Place, open: Option<&str>) -> Refusal {
-    let seen = match open {
-        Some(open) => format!("this Studio has another place open ({open})"),
-        None => "the app could not check which place this Studio has open".into(),
-    };
+pub fn wrong_place(wanted: &Place, open: &Place) -> Refusal {
     stop(&format!(
         "Refused by Studio Connector. Nothing was changed. Your team's room is for the place \
-         \"{}\" ({}), and {seen}. Don't work around this. Use list_roblox_studios to find the Studio \
-         that has the right place, or tell the person you work for to open it.",
-        wanted.name, wanted.id
+         \"{}\" ({}), and this Studio has \"{}\" ({}) open. Don't work around this. Use \
+         list_roblox_studios to find the Studio that has the right place, or tell the person you \
+         work for to open it.",
+        wanted.name, wanted.id, open.name, open.id
+    ))
+}
+
+pub fn unknown_place(said: &str) -> Refusal {
+    let said: String = said.chars().take(300).collect();
+    stop(&format!(
+        "Held by Studio Connector. Nothing was changed. Before each edit the app asks Studio which \
+         place is open, and Studio didn't give a usable answer. It said: \"{said}\". Check \
+         studio_id and datamodel_type, then send the call again. If it's still held, stop and tell \
+         the person you work for what Studio said."
     ))
 }
 
