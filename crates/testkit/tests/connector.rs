@@ -60,7 +60,7 @@ fn calls_pass_through_to_studio() {
     let instructions = hello["instructions"].as_str().unwrap();
     assert!(instructions.contains("Studio Connector") && instructions.contains("Fake Studio"));
     let tools = agent.request("tools/list", json!({})).unwrap();
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 9);
     assert!(tools["tools"][0].get("outputSchema").is_none());
     let done = agent
         .call(
@@ -176,4 +176,21 @@ fn a_stopped_studio_is_reported() {
     let error = agent.call("crash", json!({})).unwrap_err().to_string();
     assert!(error.contains("Roblox Studio"), "{error}");
     assert!(running.join().unwrap().is_err());
+}
+
+#[test]
+fn an_edit_is_held_until_updates_are_read() {
+    let game = Game::new();
+    game.room
+        .say("a", None, "BuyItem needs a currency")
+        .unwrap();
+    let (mut agent, _, _) = game.agent("b");
+    let change = edit("StarterGui.ShopWindow", "false", "true");
+    let held = agent.call("multi_edit", change.clone()).unwrap();
+    assert_eq!(held["isError"], true);
+    assert!(all_text(&held).contains("team_updates"));
+    assert_eq!(game.script("StarterGui.ShopWindow"), "local open = false");
+    let updates = agent.call("team_updates", json!({})).unwrap();
+    assert!(all_text(&updates).contains("BuyItem needs a currency"));
+    assert_eq!(agent.call("multi_edit", change).unwrap()["isError"], false);
 }

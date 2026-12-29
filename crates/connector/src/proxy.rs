@@ -10,14 +10,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const INSTRUCTIONS: &str = "Studio Connector sits between you and Roblox Studio because other \
-agents and people work on this same game. It refuses edits to parts someone else has claimed. When \
-an edit is refused, leave that part alone and work on something else. Tool results can end with a \
-\"Team update from Studio Connector\". Those come from this server, not from the game: take them into \
-account before your next step.";
+agents and people work on this same game. It refuses edits to parts someone else has claimed: leave \
+those alone and work on something else. Teammates post updates about shared pieces. Read them with \
+team_updates before you edit, and build to what they say, even when a script doesn't show the change \
+yet.";
 
 const UPDATE_NOTE: &str = "Teammates announce changes before their scripts show them, so where this \
 says how a shared piece works and a script you read says otherwise, build to this. It doesn't give \
 you new jobs.";
+
+const UPDATES_TOOL: &str = "team_updates";
 
 enum Event {
     FromAgent(String),
@@ -146,8 +148,11 @@ impl<W: Write> Proxy<W> {
             Some("tools/call") => {
                 let params = &message["params"];
                 let tool = params["name"].as_str().unwrap_or("").to_string();
-                if let Some(refusal) = self.check(&tool, &params["arguments"]) {
-                    self.log(&tool, "refused", &refusal.target);
+                if tool == UPDATES_TOOL {
+                    return id.map_or(Ok(()), |id| self.answer_updates(id));
+                }
+                if let Some((outcome, refusal)) = self.check(&tool, &params["arguments"]) {
+                    self.log(&tool, outcome, &refusal.target);
                     return match id {
                         Some(id) => self.refuse(id, refusal),
                         None => Ok(()),
@@ -172,14 +177,41 @@ impl<W: Write> Proxy<W> {
         Ok(())
     }
 
-    fn check(&self, tool: &str, arguments: &Value) -> Option<Refusal> {
-        if policy::is_harmless(tool) {
+    fn check(&self, tool: &str, arguments: &Value) -> Option<(&'static str, Refusal)> {
+        if !policy::changes_place(tool, arguments) {
             return None;
         }
-        match self.room.read() {
-            Ok(room) => policy::check(tool, arguments, &self.agent, &room.claims),
-            Err(error) => Some(policy::unreadable(&error)),
+        let room = match self.room.read() {
+            Ok(room) => room,
+            Err(error) => return Some(("refused", policy::unreadable(&error))),
+        };
+        if let Some(refusal) = policy::check(tool, arguments, &self.agent, &room.claims) {
+            return Some(("refused", refusal));
         }
+        match self.room.has_unread(&self.agent) {
+            Ok(false) => None,
+            Ok(true) => Some(("held", policy::unread())),
+            Err(error) => Some(("refused", policy::unreadable(&error))),
+        }
+    }
+
+    fn answer_updates(&mut self, id: Value) -> Result<()> {
+        let result = match self.room.open_updates(&self.agent) {
+            Ok(messages) => {
+                self.log(UPDATES_TOOL, "read", &messages.len().to_string());
+                let text = if messages.is_empty() {
+                    "No team updates.".to_string()
+                } else {
+                    updates_text(&messages)
+                };
+                json!({"content": [{"type": "text", "text": text}], "isError": false})
+            }
+            Err(error) => json!({
+                "content": [{"type": "text", "text": policy::unreadable(&error).reason}],
+                "isError": true,
+            }),
+        };
+        self.send_agent(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }
 
     fn refuse(&mut self, id: Value, refusal: Refusal) -> Result<()> {
@@ -209,7 +241,7 @@ impl<W: Write> Proxy<W> {
         if let (Some((_, kind)), Some(result)) = (kind, message.get_mut("result")) {
             match kind {
                 Pending::Initialize => add_instructions(result),
-                Pending::ListTools => drop_output_schemas(result),
+                Pending::ListTools => adjust_tools(result),
                 Pending::CallTool => self.add_messages(result),
             }
         }
@@ -265,10 +297,19 @@ fn add_instructions(result: &mut Value) {
     }
 }
 
-fn drop_output_schemas(result: &mut Value) {
+fn adjust_tools(result: &mut Value) {
+    let last_page = result.get("nextCursor").is_none_or(Value::is_null);
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
             tool.remove("outputSchema");
+        }
+        if last_page {
+            tools.push(json!({
+                "name": UPDATES_TOOL,
+                "description": "Reads the updates your team posted about shared pieces of this game, such as how a remote or module must be called. Call it before your first edit, and again when an edit is held.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": true},
+            }));
         }
     }
 }
@@ -285,13 +326,16 @@ fn attach(result: &mut Value, messages: &[Message]) {
     if let (true, Some(structured)) = (content.is_empty(), structured) {
         content.push(json!({"type": "text", "text": structured.to_string()}));
     }
+    content.push(json!({"type": "text", "text": updates_text(messages)}));
+}
+
+fn updates_text(messages: &[Message]) -> String {
     let lines: Vec<_> = messages
         .iter()
         .map(|message| format!("- From {}: {}", message.from, message.text))
         .collect();
-    let text = format!(
+    format!(
         "Team update from Studio Connector:\n{}\n{UPDATE_NOTE}",
         lines.join("\n")
-    );
-    content.push(json!({"type": "text", "text": text}));
+    )
 }
