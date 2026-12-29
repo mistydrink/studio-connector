@@ -1,19 +1,23 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use studio_connector::{memory::TaskState, room::RoomStore, setup};
+use studio_connector::{
+    link::enter, memory::TaskState, people::Place, protocol::Hello, room::RoomStore, scan, setup,
+};
 use testkit::StudioClient;
 use testkit::harness::{AgentOptions, Client, activity, ask, fake_studio, remove, serve};
+use testkit::network::{Cable, Server};
 
 const PLAN: &str = include_str!("shop-plan.toml");
 const TASK: &str = "Do your part of the Roblox game that is open in Studio, with the \
 studio-connector tools. Finish the whole task, then say in two sentences what you built.";
 const SERVER: &str = "Server agent";
 const WINDOW: &str = "Window agent";
+const CUT: Duration = Duration::from_secs(20);
 const PIECES: &[&str] = &[
     "ServerScriptService.ShopServer",
     "ReplicatedStorage.ShopRemotes",
@@ -44,7 +48,7 @@ return "LocalPlayer.PlayerGui" .. string.sub(button:GetFullName(), #gui:GetFullN
 
 #[derive(Parser)]
 #[command(
-    about = "Phase 2 test: two agents build a server script and a UI at the same time, and they work together the first time"
+    about = "Phase 2 and 3 test: two agents build a server script and a UI at the same time, and they work together the first time"
 )]
 struct Cli {
     #[arg(long, value_enum, default_value = "claude")]
@@ -62,6 +66,11 @@ struct Cli {
         help = "Use the open Roblox Studio. Replaces ShopServer, ShopRemotes and Shop in the open place"
     )]
     real_studio: bool,
+    #[arg(
+        long,
+        help = "Phase 3: put the agents with two people in one room, and cut the window's connection for 20 seconds in the middle"
+    )]
+    online: bool,
     #[command(flatten)]
     options: AgentOptions,
     #[arg(long, default_value = "trial-results")]
@@ -106,40 +115,140 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
         fake_studio(&dir.join("scripts.json"))?
     };
     let mut direct = StudioClient::open(&studio)?;
+    let place = scan::read_place(&mut direct)?;
     for piece in PIECES {
         remove(&mut direct, piece)?;
     }
     drop(direct);
 
-    let room = RoomStore::new(dir.join("room"));
-    room.apply_plan(&toml::from_str(PLAN)?)?;
-    let build = |agent: &str, client: Client, model: &Option<String>, folder: &str| {
-        let dir = dir.join(folder);
-        fs::create_dir_all(dir.join("work"))?;
-        setup::write_notes(&dir.join("work"))?;
-        let serve = serve(agent, room.dir(), &studio);
-        ask(client, model.as_deref(), &cli.options, &dir, &serve, TASK)
+    let online = if cli.online {
+        Some(Online::start(&dir, place)?)
+    } else {
+        None
     };
-    let (server, window) = thread::scope(|scope| {
-        let server = scope.spawn(|| build(SERVER, cli.server, &cli.server_model, "server"));
-        let window = scope.spawn(|| build(WINDOW, cli.window, &cli.window_model, "window"));
-        (server.join().unwrap(), window.join().unwrap())
+    let (room, windows_room) = match &online {
+        Some(online) => (online.host.clone(), online.friend.clone()),
+        None => {
+            let room = RoomStore::new(dir.join("room"));
+            (room.clone(), room)
+        }
+    };
+    room.apply_plan(&toml::from_str(PLAN)?)?;
+    let build =
+        |agent: &str, room: &RoomStore, client: Client, model: &Option<String>, folder: &str| {
+            let dir = dir.join(folder);
+            fs::create_dir_all(dir.join("work"))?;
+            setup::write_notes(&dir.join("work"))?;
+            let serve = serve(agent, room.dir(), &studio);
+            ask(client, model.as_deref(), &cli.options, &dir, &serve, TASK)
+        };
+    let (server, window, trouble) = thread::scope(|scope| {
+        let server = scope.spawn(|| build(SERVER, &room, cli.server, &cli.server_model, "server"));
+        let window = scope.spawn(|| {
+            build(
+                WINDOW,
+                &windows_room,
+                cli.window,
+                &cli.window_model,
+                "window",
+            )
+        });
+        let trouble = online
+            .as_ref()
+            .map(|online| online.interrupt(|| window.is_finished()));
+        (server.join().unwrap(), window.join().unwrap(), trouble)
     });
 
     let mut problems = Vec::new();
+    if let Some(trouble) = trouble {
+        problems.extend(trouble?);
+    }
     for (agent, finished) in [(SERVER, server?), (WINDOW, window?)] {
         if !finished {
             problems.push(format!("{agent} did not finish"));
         }
     }
-    problems.extend(check_room(&room)?);
+    let log = match &online {
+        Some(online) => activity(&online.records)?,
+        None => activity(room.dir())?,
+    };
+    problems.extend(check_room(&room, &log)?);
     if problems.is_empty() && cli.real_studio {
         problems.extend(join(&dir)?);
     }
     Ok(problems)
 }
 
-fn check_room(store: &RoomStore) -> Result<Vec<String>> {
+/// Two people with their own folders, a room server, and a connection that can be cut.
+struct Online {
+    host: RoomStore,
+    friend: RoomStore,
+    records: PathBuf,
+    cable: Cable,
+    _server: Server,
+}
+
+impl Online {
+    fn start(dir: &Path, place: Place) -> Result<Self> {
+        let rooms = dir.join("rooms");
+        let server = Server::start(rooms.clone(), "127.0.0.1:0")?;
+        let cable = Cable::to(server.address)?;
+        let name = "Server person".to_string();
+        let hello = Hello::Create { name, place };
+        let (pass, code) = enter(&format!("http://{}", server.address), hello)?;
+        pass.save(&dir.join("host"))?;
+        let hello = Hello::Join {
+            code: code.context("no join code")?,
+            name: "Window person".into(),
+        };
+        let (pass, _) = enter(&format!("http://{}", cable.address), hello)?;
+        pass.save(&dir.join("friend"))?;
+        let records = fs::read_dir(&rooms)?.next().context("no room")??.path();
+        Ok(Self {
+            host: RoomStore::open(dir.join("host"))?,
+            friend: RoomStore::open(dir.join("friend"))?,
+            records,
+            cable,
+            _server: server,
+        })
+    }
+
+    /// Says yes for the window's person, then cuts their connection after the first edit.
+    fn interrupt(&self, finished: impl Fn() -> bool) -> Result<Vec<String>> {
+        let mut asked = false;
+        while !finished() {
+            thread::sleep(Duration::from_millis(300));
+            for task in self.host.read()?.tasks {
+                if task.waiting_for.is_some() {
+                    self.friend.answer_task(&task.card.id, true, "")?;
+                    asked = true;
+                }
+            }
+            let edited = activity(&self.records)?.iter().any(|entry| {
+                entry["agent"] == WINDOW
+                    && entry["tool"] == "multi_edit"
+                    && entry["outcome"] == "passed"
+            });
+            if edited {
+                self.cable.cut();
+                thread::sleep(CUT);
+                let gone = finished();
+                self.cable.repair();
+                let mut problems = Vec::new();
+                if gone {
+                    problems.push("the window agent stopped while it had no connection".into());
+                }
+                if !asked {
+                    problems.push("the window's person was not asked first".into());
+                }
+                return Ok(problems);
+            }
+        }
+        Ok(vec!["the connection was never cut".into()])
+    }
+}
+
+fn check_room(store: &RoomStore, log: &[Value]) -> Result<Vec<String>> {
     let room = store.read()?;
     let mut problems = Vec::new();
     for task in &room.tasks {
@@ -147,7 +256,6 @@ fn check_room(store: &RoomStore) -> Result<Vec<String>> {
             problems.push(format!("{} was not handed in", task.card.id));
         }
     }
-    let log = activity(store.dir())?;
     let first = |agent: &str, tool: &str, outcome: &str| {
         log.iter().position(|entry| {
             entry["agent"] == agent && entry["tool"] == tool && entry["outcome"] == outcome

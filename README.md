@@ -154,6 +154,14 @@ target/debug/trial-together --real-studio --server claude --window codex --timeo
 
 Open one empty test place first: each run replaces `ServerScriptService.ShopServer`, `ReplicatedStorage.ShopRemotes` and `StarterGui.Shop`. Without `--real-studio` it uses the fake Studio, which can't play the game, so only the building is checked.
 
+## Phase 3 test
+
+The same build with `--online`: the agents belong to two people in one room, the second person has to say yes first, and their connection is cut for 20 seconds in the middle. It runs a room server on this PC.
+
+```
+target/debug/trial-together --online --real-studio --server claude --window codex --timeout 900 --out results-online
+```
+
 ## Layout
 
 - `crates/connector`: the app
