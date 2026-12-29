@@ -61,7 +61,7 @@ target/debug/trial --client claude --out results-claude
 target/debug/trial --client codex --out results-codex
 ```
 
-This uses a fake Studio. Add `--real-studio` to use Roblox Studio, with one empty test place open: each run replaces `ServerScriptService.ShopServer` and `StarterGui.ShopWindow`.
+This uses a fake Studio. Add `--real-studio` to use Roblox Studio, with one empty test place open: each run replaces `ServerScriptService.ShopServer` and `StarterGui.ShopWindow`. If Codex also has a direct Roblox Studio server, add `--codex-without Roblox_Studio` to turn it off during the runs.
 
 ## Layout
 

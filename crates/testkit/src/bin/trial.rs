@@ -41,6 +41,11 @@ struct Cli {
     real_studio: bool,
     #[arg(long)]
     model: Option<String>,
+    #[arg(
+        long,
+        help = "Turn off this MCP server from Codex's own settings during the runs"
+    )]
+    codex_without: Vec<String>,
     #[arg(long, default_value_t = 240)]
     timeout: u64,
     #[arg(long, default_value = "trial-results")]
@@ -199,6 +204,11 @@ fn ask(cli: &Cli, dir: &Path, work: &Path, serve: &[String]) -> Result<bool> {
                 command
                     .arg("-c")
                     .arg(format!("mcp_servers.studio-connector.{setting}"));
+            }
+            for name in &cli.codex_without {
+                command
+                    .arg("-c")
+                    .arg(format!("mcp_servers.{name}.enabled=false"));
             }
             command
         }
