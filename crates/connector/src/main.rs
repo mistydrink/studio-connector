@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use studio_connector::{proxy, room::RoomStore, studio};
+use studio_connector::{proxy, room::RoomStore, setup, studio};
 
 #[derive(Parser)]
 #[command(
@@ -52,6 +52,11 @@ enum Action {
         #[arg(long)]
         to: Option<String>,
     },
+    #[command(about = "Tell the agents in a project folder to follow team updates")]
+    Setup {
+        #[arg(default_value = ".")]
+        folder: PathBuf,
+    },
     #[command(about = "Show claims")]
     Status,
 }
@@ -73,6 +78,12 @@ fn main() -> Result<()> {
         Action::Claim { path, agent, task } => room.claim(&path, &agent, task),
         Action::Release { path, agent } => room.release(&path, &agent),
         Action::Say { text, from, to } => room.say(&from, to, &text),
+        Action::Setup { folder } => {
+            for file in setup::write_notes(&folder)? {
+                println!("Updated {}", file.display());
+            }
+            Ok(())
+        }
         Action::Status => {
             println!("Room: {}", room.dir().display());
             for claim in room.read()?.claims {

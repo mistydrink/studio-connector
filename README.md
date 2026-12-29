@@ -28,6 +28,12 @@ Codex:
 codex mcp add studio-connector -- /path/to/studio-connector serve --agent "Agent B"
 ```
 
+Then run this in the folder you start your agent from. It adds a short note to `CLAUDE.md` and `AGENTS.md` that says you want team updates followed. Without it, agents often treat updates as untrusted text from a tool.
+
+```
+studio-connector setup
+```
+
 ## Claims and messages
 
 ```
@@ -44,6 +50,7 @@ Claims, messages and an activity log are kept in `.studio-connector` in your hom
 | Call | What happens |
 | --- | --- |
 | Reading, searching, playtesting | Passes |
+| Any change while team updates are unread | Held until the agent calls `team_updates` |
 | `multi_edit` | Refused inside another agent's claim |
 | `execute_luau` on the place | Refused if it names something another agent has claimed. While others hold claims, also refused if it writes script source or clears a container |
 | `insert_asset`, `generate_*` | Refused inside another agent's claim |

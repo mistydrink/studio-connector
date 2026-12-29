@@ -59,8 +59,13 @@ pub fn is_harmless(tool: &str) -> bool {
     HARMLESS.contains(&tool)
 }
 
+pub fn changes_place(tool: &str, arguments: &Value) -> bool {
+    let in_playtest = matches!(text(arguments, "datamodel_type"), "Client" | "Server");
+    !is_harmless(tool) && !(tool == "execute_luau" && in_playtest)
+}
+
 pub fn check(tool: &str, arguments: &Value, agent: &str, claims: &[Claim]) -> Option<Refusal> {
-    if is_harmless(tool) {
+    if !changes_place(tool, arguments) {
         return None;
     }
     let mut others = claims.iter().filter(|claim| claim.owner != agent);
@@ -68,12 +73,7 @@ pub fn check(tool: &str, arguments: &Value, agent: &str, claims: &[Claim]) -> Op
         "multi_edit" => others
             .find(|claim| path_hits(text(arguments, "file_path"), claim))
             .map(held),
-        "execute_luau" => {
-            if matches!(text(arguments, "datamodel_type"), "Client" | "Server") {
-                return None;
-            }
-            check_code(text(arguments, "code"), others.collect())
-        }
+        "execute_luau" => check_code(text(arguments, "code"), others.collect()),
         _ => {
             let mut values = Vec::new();
             strings(arguments, &mut values);
@@ -84,6 +84,17 @@ pub fn check(tool: &str, arguments: &Value, agent: &str, claims: &[Claim]) -> Op
                 .find(|claim| values.iter().any(|value| path_hits(value, claim)))
                 .map(held)
         }
+    }
+}
+
+pub fn unread() -> Refusal {
+    Refusal {
+        target: String::new(),
+        reason:
+            "Held by Studio Connector. Nothing was changed. There are team updates you haven't \
+                 read, and they can affect this edit. Call team_updates, adjust the edit if it \
+                 needs it, then send it again."
+                .into(),
     }
 }
 

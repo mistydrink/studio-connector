@@ -31,6 +31,7 @@ pub struct Room {
     pub claims: Vec<Claim>,
     pub messages: Vec<Message>,
     pub seen: BTreeMap<String, u64>,
+    pub read: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,15 +124,33 @@ impl RoomStore {
     }
 
     pub fn take_messages(&self, agent: &str) -> Result<Vec<Message>> {
-        if unread(&self.read()?, agent).is_empty() {
+        let room = self.read()?;
+        if after(&room, &room.seen, agent).is_empty() {
             return Ok(Vec::new());
         }
         self.update(|room| {
-            let messages = unread(room, agent);
+            let messages = after(room, &room.seen, agent);
             if let Some(last) = room.messages.last() {
                 room.seen.insert(agent.to_string(), last.id);
             }
             Ok(messages)
+        })
+    }
+
+    pub fn has_unread(&self, agent: &str) -> Result<bool> {
+        let room = self.read()?;
+        Ok(!after(&room, &room.read, agent).is_empty())
+    }
+
+    pub fn open_updates(&self, agent: &str) -> Result<Vec<Message>> {
+        self.update(|room| {
+            if let Some(last) = room.messages.last() {
+                room.seen.insert(agent.to_string(), last.id);
+                room.read.insert(agent.to_string(), last.id);
+            }
+            let mut messages = after(room, &BTreeMap::new(), agent);
+            let older = messages.len().saturating_sub(20);
+            Ok(messages.split_off(older))
         })
     }
 
@@ -151,8 +170,8 @@ impl RoomStore {
     }
 }
 
-fn unread(room: &Room, agent: &str) -> Vec<Message> {
-    let seen = room.seen.get(agent).copied().unwrap_or(0);
+fn after(room: &Room, marks: &BTreeMap<String, u64>, agent: &str) -> Vec<Message> {
+    let seen = marks.get(agent).copied().unwrap_or(0);
     room.messages
         .iter()
         .filter(|message| message.id > seen && message.from != agent)
@@ -194,6 +213,17 @@ mod tests {
         assert!(store.take_messages("c").unwrap().is_empty());
         assert_eq!(store.take_messages("b").unwrap().len(), 1);
         assert!(store.take_messages("b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn updates_stay_unread_until_opened() {
+        let (_dir, store) = store();
+        store.say("a", None, "hello").unwrap();
+        store.take_messages("b").unwrap();
+        assert!(store.has_unread("b").unwrap());
+        assert!(!store.has_unread("a").unwrap());
+        assert_eq!(store.open_updates("b").unwrap().len(), 1);
+        assert!(!store.has_unread("b").unwrap());
     }
 
     #[test]
