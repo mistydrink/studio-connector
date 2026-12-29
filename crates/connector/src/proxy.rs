@@ -1,25 +1,25 @@
 use crate::policy::{self, Refusal};
-use crate::room::{Message, RoomStore};
-use crate::studio;
+use crate::room::{Message, RoomStore, after};
+use crate::{briefing, studio, tools};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const INSTRUCTIONS: &str = "Studio Connector sits between you and Roblox Studio because other \
-agents and people work on this same game. It refuses edits to parts someone else has claimed: leave \
-those alone and work on something else. Teammates post updates about shared pieces. Read them with \
-team_updates before you edit, and build to what they say, even when a script doesn't show the change \
-yet.";
+agents and people work on this same game. Call get_briefing first: it says what the game is, what \
+your task is and how the pieces connect. Then take your task with start_task and build only inside \
+its area. Edits outside it, or in parts someone else has claimed, are refused: leave those alone. \
+Teammates post updates about shared pieces. Read them with team_updates when an edit is held, and \
+build to what they say, even when a script doesn't show the change yet.";
 
-const UPDATE_NOTE: &str = "Teammates announce changes before their scripts show them, so where this \
-says how a shared piece works and a script you read says otherwise, build to this. It doesn't give \
-you new jobs.";
-
-const UPDATES_TOOL: &str = "team_updates";
+const RENEW_EVERY: Duration = Duration::from_secs(30);
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+const LONGEST_WAIT: Duration = Duration::from_secs(45);
 
 enum Event {
     FromAgent(String),
@@ -32,6 +32,7 @@ enum Pending {
     Initialize,
     ListTools,
     CallTool,
+    Create { path: String, class: String },
 }
 
 struct Proxy<W: Write> {
@@ -40,6 +41,9 @@ struct Proxy<W: Write> {
     to_agent: W,
     to_studio: Option<ChildStdin>,
     pending: HashMap<String, (Value, Pending)>,
+    waiting: Vec<(Value, Instant)>,
+    briefed: bool,
+    renewed: Option<Instant>,
 }
 
 pub fn run<R, W>(
@@ -75,9 +79,29 @@ where
         to_agent,
         to_studio: child.stdin.take(),
         pending: HashMap::new(),
+        waiting: Vec::new(),
+        briefed: false,
+        renewed: None,
     };
     let mut result = Ok(());
-    for event in events {
+    loop {
+        proxy.renew();
+        let pause = if proxy.waiting.is_empty() {
+            RENEW_EVERY
+        } else {
+            LOOK_EVERY
+        };
+        let event = match events.recv_timeout(pause) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => {
+                result = proxy.answer_waiting();
+                if result.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         result = match event {
             Event::FromAgent(line) => proxy.on_agent_line(&line),
             Event::FromStudio(line) => proxy.on_studio_line(&line),
@@ -136,8 +160,10 @@ impl<W: Write> Proxy<W> {
             Some("tools/call") => {
                 let params = &message["params"];
                 let tool = params["name"].as_str().unwrap_or("").to_string();
-                if tool == UPDATES_TOOL {
-                    return id.map_or(Ok(()), |id| self.answer_updates(id));
+                if tools::is_ours(&tool) {
+                    return id.map_or(Ok(()), |id| {
+                        self.answer_ours(id, &tool, &params["arguments"])
+                    });
                 }
                 if let Some((outcome, refusal)) = self.check(&tool, &params["arguments"]) {
                     self.log(&tool, outcome, &refusal.target);
@@ -146,12 +172,14 @@ impl<W: Write> Proxy<W> {
                         None => Ok(()),
                     };
                 }
-                self.log(
-                    &tool,
-                    "passed",
-                    params["arguments"]["file_path"].as_str().unwrap_or(""),
-                );
-                Some(Pending::CallTool)
+                let word = |key: &str| params["arguments"][key].as_str().unwrap_or("").to_string();
+                let (path, class) = (word("file_path"), word("className"));
+                self.log(&tool, "passed", &path);
+                Some(if tool == "multi_edit" && !class.is_empty() {
+                    Pending::Create { path, class }
+                } else {
+                    Pending::CallTool
+                })
             }
             _ => None,
         };
@@ -173,33 +201,70 @@ impl<W: Write> Proxy<W> {
             Ok(room) => room,
             Err(error) => return Some(("refused", policy::unreadable(&error))),
         };
-        if let Some(refusal) = policy::check(tool, arguments, &self.agent, &room.claims) {
+        if let Some(stop) = policy::before(tool, self.briefed, &room) {
+            return Some(stop);
+        }
+        if let Some(refusal) = policy::check(tool, arguments, &self.agent, &room.live_claims()) {
             return Some(("refused", refusal));
         }
-        match self.room.has_unread(&self.agent) {
-            Ok(false) => None,
-            Ok(true) => Some(("held", policy::unread())),
-            Err(error) => Some(("refused", policy::unreadable(&error))),
+        if !after(&room, &room.read, &self.agent).is_empty() {
+            return Some(("held", policy::unread()));
+        }
+        policy::check_area(tool, arguments, &self.agent, &room)
+    }
+
+    fn renew(&mut self) {
+        if self
+            .renewed
+            .is_some_and(|last| last.elapsed() < RENEW_EVERY)
+        {
+            return;
+        }
+        self.renewed = Some(Instant::now());
+        if let Err(error) = self.room.renew(&self.agent) {
+            eprintln!("studio-connector: could not renew claims: {error:#}");
         }
     }
 
-    fn answer_updates(&mut self, id: Value) -> Result<()> {
-        let result = match self.room.open_updates(&self.agent) {
-            Ok(messages) => {
-                self.log(UPDATES_TOOL, "read", &messages.len().to_string());
-                let text = if messages.is_empty() {
-                    "No team updates.".to_string()
-                } else {
-                    updates_text(&messages)
-                };
-                json!({"content": [{"type": "text", "text": text}], "isError": false})
-            }
-            Err(error) => json!({
-                "content": [{"type": "text", "text": policy::unreadable(&error).reason}],
-                "isError": true,
-            }),
-        };
-        self.send_agent(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    fn answer_ours(&mut self, id: Value, tool: &str, arguments: &Value) -> Result<()> {
+        if tool == tools::WAIT {
+            self.waiting.push((id, Instant::now() + LONGEST_WAIT));
+            return self.answer_waiting();
+        }
+        let answer = tools::answer(&self.room, &self.agent, tool, arguments);
+        self.briefed |= tool == tools::GET_BRIEFING && answer.is_ok();
+        self.finish_ours(id, tool, answer, &detail(tool, arguments))
+    }
+
+    fn answer_waiting(&mut self) -> Result<()> {
+        for (id, deadline) in std::mem::take(&mut self.waiting) {
+            let answer = match tools::check_wait(&self.room, &self.agent) {
+                Ok(Some(text)) => Ok(text),
+                Ok(None) if Instant::now() < deadline => {
+                    self.waiting.push((id, deadline));
+                    continue;
+                }
+                Ok(None) => tools::still_waiting(&self.room, &self.agent),
+                Err(error) => Err(error),
+            };
+            self.finish_ours(id, tools::WAIT, answer, "")?;
+        }
+        Ok(())
+    }
+
+    fn finish_ours(
+        &mut self,
+        id: Value,
+        tool: &str,
+        answer: Result<String>,
+        detail: &str,
+    ) -> Result<()> {
+        let failed = answer.is_err();
+        self.log(tool, if failed { "failed" } else { "done" }, detail);
+        let text = answer.unwrap_or_else(|error| format!("Not done: {error:#}."));
+        self.send_agent(&json!({"jsonrpc": "2.0", "id": id, "result": {
+            "content": [{"type": "text", "text": text}], "isError": failed,
+        }}))
     }
 
     fn refuse(&mut self, id: Value, refusal: Refusal) -> Result<()> {
@@ -231,6 +296,12 @@ impl<W: Write> Proxy<W> {
                 Pending::Initialize => add_instructions(result),
                 Pending::ListTools => adjust_tools(result),
                 Pending::CallTool => self.add_messages(result),
+                Pending::Create { path, class } => {
+                    if result["isError"] != true {
+                        self.note_on_map(&path, &class);
+                    }
+                    self.add_messages(result);
+                }
             }
         }
         self.send_agent(&message)
@@ -244,6 +315,16 @@ impl<W: Write> Proxy<W> {
             }
             Ok(_) => {}
             Err(error) => eprintln!("studio-connector: could not read messages: {error:#}"),
+        }
+    }
+
+    fn note_on_map(&self, path: &str, class: &str) {
+        let noted = self.room.update(|room| {
+            room.note_on_map(path, class, "");
+            Ok(())
+        });
+        if let Err(error) = noted {
+            eprintln!("studio-connector: could not update the map: {error:#}");
         }
     }
 
@@ -287,17 +368,12 @@ fn add_instructions(result: &mut Value) {
 
 fn adjust_tools(result: &mut Value) {
     let last_page = result.get("nextCursor").is_none_or(Value::is_null);
-    if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
-        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+    if let Some(all) = result.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in all.iter_mut().filter_map(Value::as_object_mut) {
             tool.remove("outputSchema");
         }
         if last_page {
-            tools.push(json!({
-                "name": UPDATES_TOOL,
-                "description": "Reads the updates your team posted about shared pieces of this game, such as how a remote or module must be called. Call it before your first edit, and again when an edit is held.",
-                "inputSchema": {"type": "object", "properties": {}},
-                "annotations": {"readOnlyHint": true},
-            }));
+            all.extend(tools::list());
         }
     }
 }
@@ -314,16 +390,18 @@ fn attach(result: &mut Value, messages: &[Message]) {
     if let (true, Some(structured)) = (content.is_empty(), structured) {
         content.push(json!({"type": "text", "text": structured.to_string()}));
     }
-    content.push(json!({"type": "text", "text": updates_text(messages)}));
+    content.push(json!({"type": "text", "text": briefing::updates(messages)}));
 }
 
-fn updates_text(messages: &[Message]) -> String {
-    let lines: Vec<_> = messages
-        .iter()
-        .map(|message| format!("- From {}: {}", message.from, message.text))
-        .collect();
-    format!(
-        "Team update from Studio Connector:\n{}\n{UPDATE_NOTE}",
-        lines.join("\n")
-    )
+fn detail(tool: &str, arguments: &Value) -> String {
+    let word = |key: &str| arguments[key].as_str().unwrap_or("");
+    match tool {
+        "start_task" => format!("{}: {}", word("task"), word("in_your_own_words")),
+        "publish_contract" => word("name").to_string(),
+        "claim" | "release" => word("path").to_string(),
+        "message" => word("text").to_string(),
+        "save_progress" => word("note").to_string(),
+        "finish_task" => word("proof").to_string(),
+        _ => String::new(),
+    }
 }

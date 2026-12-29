@@ -1,0 +1,35 @@
+brief = """
+A shop game where players earn coins and spend them on items.
+It is for players on phones and PC. The goal right now is a working shop.
+"""
+
+rules = [
+	"Server scripts go in ServerScriptService, shared remotes in ReplicatedStorage.",
+	"The server decides prices and checks every purchase.",
+]
+
+# A task can't start until every field is filled in.
+# Write [] for a list with nothing in it, and "none" for a text that doesn't apply.
+[[task]]
+id = "shop-server"
+make = "Shop server with 10 items"
+why = "Players need somewhere to spend coins"
+where = ["ServerScriptService.ShopServer", "ReplicatedStorage.ShopRemotes"]
+uses = []
+looks_like = "none"
+done_when = "Buying takes coins and adds the item; can't buy without enough coins"
+dont_touch = ["StarterGui"]
+waits_for = []
+publishes = ["BuyItem"]
+
+[[task]]
+id = "shop-window"
+make = "Shop window with 10 items"
+why = "Players need to see what they can buy"
+where = ["StarterGui.Shop"]
+uses = ["BuyItem"]
+looks_like = "Dark panel, rounded corners, one row per item with its price"
+done_when = "Pressing an item buys it through BuyItem, and the window shows the coins left"
+dont_touch = ["ServerScriptService", "player data"]
+waits_for = ["BuyItem"]
+# for = "Agent B"   Only this agent may take the task

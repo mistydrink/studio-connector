@@ -1,5 +1,6 @@
+use crate::briefing;
 use crate::path::InstancePath;
-use crate::room::Claim;
+use crate::room::{Claim, Room};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -84,6 +85,107 @@ pub fn check(tool: &str, arguments: &Value, agent: &str, claims: &[Claim]) -> Op
                 .find(|claim| values.iter().any(|value| path_hits(value, claim)))
                 .map(held)
         }
+    }
+}
+
+pub fn before(tool: &str, briefed: bool, room: &Room) -> Option<(&'static str, Refusal)> {
+    if !room.has_plan() {
+        return None;
+    }
+    if !briefed {
+        return Some((
+            "held",
+            stop(
+                "Held by Studio Connector. Nothing was changed. Call get_briefing first. It says what this game is, what your task is and how the pieces connect.",
+            ),
+        ));
+    }
+    matches!(tool, "open_place" | "close_place").then(|| {
+        (
+            "refused",
+            stop("Refused by Studio Connector. Your team works in the place that is open now. Ask the person you work for to open or close places."),
+        )
+    })
+}
+
+pub fn check_area(
+    tool: &str,
+    arguments: &Value,
+    agent: &str,
+    room: &Room,
+) -> Option<(&'static str, Refusal)> {
+    if !room.has_plan() {
+        return None;
+    }
+    let own: Vec<_> = room
+        .claims
+        .iter()
+        .filter(|claim| claim.owner == agent)
+        .collect();
+    let task = room.task_of(agent);
+    if own.is_empty() {
+        return Some((
+            "held",
+            stop(
+                "Held by Studio Connector. Nothing was changed. You haven't taken a task. Call start_task with one from get_briefing, then send the edit again.",
+            ),
+        ));
+    }
+    let target = match tool {
+        "multi_edit" => Some(text(arguments, "file_path")),
+        _ if PLACES_INTO_WORKSPACE.contains(&tool) => Some(
+            arguments
+                .get("parentPath")
+                .and_then(Value::as_str)
+                .unwrap_or("Workspace"),
+        ),
+        _ => None,
+    };
+    if let Some(target) = target
+        && !own.iter().any(|claim| path_hits(target, claim))
+    {
+        let areas: Vec<_> = own.iter().map(|claim| &*claim.path).collect();
+        return Some((
+            "refused",
+            Refusal {
+                target: target.to_string(),
+                reason: format!(
+                    "Refused by Studio Connector. Nothing was changed. {target} is outside your area, which is {}. \
+                     Build inside it. If your task can't be done without this piece, call claim for it.",
+                    areas.join(", ")
+                ),
+            },
+        ));
+    }
+    match task {
+        Some(task) => {
+            let unmet = !room.unmet(&task.card.publishes).is_empty()
+                || !room
+                    .unmet(task.card.waits_for.as_deref().unwrap_or_default())
+                    .is_empty();
+            unmet.then(|| {
+                (
+                    "held",
+                    stop(&format!(
+                        "Held by Studio Connector. Nothing was changed. {}",
+                        briefing::next_step(room, &task.card)
+                    )),
+                )
+            })
+        }
+        None => own.iter().all(|claim| claim.leased).then(|| {
+            (
+                "held",
+                stop("Held by Studio Connector. Nothing was changed. You already handed this task in. If it needs a fix, call start_task with it again, then finish_task when it's fixed."),
+            )
+        }),
+    }
+}
+
+fn stop(reason: &str) -> Refusal {
+    Refusal {
+        target: String::new(),
+        reason: reason.to_string(),
     }
 }
 
@@ -182,6 +284,7 @@ mod tests {
             path: "ServerScriptService.ShopServer".into(),
             owner: "a".into(),
             task: Some("shop server".into()),
+            leased: false,
         }]
     }
 
@@ -271,6 +374,7 @@ mod tests {
             path: "Workspace".into(),
             owner: "a".into(),
             task: None,
+            leased: false,
         }];
         assert!(check("insert_asset", &json!({"assetId": "1"}), "b", &workspace).is_some());
     }

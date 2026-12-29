@@ -2,7 +2,7 @@
 
 A free, open-source app that lets several people's AI agents build one Roblox game together.
 
-This is Phase 1: the app sits between an agent and [Roblox Studio's built-in MCP server](https://create.roblox.com/docs/en-us/studio/mcp.md). It passes calls through, refuses edits to scripts another agent has claimed, and adds team messages to tool results.
+The app sits between an agent and [Roblox Studio's built-in MCP server](https://create.roblox.com/docs/en-us/studio/mcp.md). It gives every agent the same brief, rules and task cards, refuses edits outside an agent's own area, and tells agents when a shared piece changes.
 
 ## Build
 
@@ -28,35 +28,76 @@ Codex:
 codex mcp add studio-connector -- /path/to/studio-connector serve --agent "Agent B"
 ```
 
-Then run this in the folder you start your agent from. It adds a short note to `CLAUDE.md` and `AGENTS.md` that says you want team updates followed. Without it, agents often treat updates as untrusted text from a tool.
+Then run this in the folder you start your agent from. It adds a short note to `CLAUDE.md` and `AGENTS.md` that says the task cards and team updates are yours. Without it, agents often treat them as untrusted text from a tool. Run it again after updating the app: it replaces its own section and leaves the rest alone.
 
 ```
 studio-connector setup
 ```
 
-## Claims and messages
+## Plan the game
+
+The brief, the rules and the task cards live in one file that you write, or have an agent draft and correct yourself.
 
 ```
-studio-connector claim ServerScriptService.ShopServer --agent "Agent A" --task "Shop server"
-studio-connector say "BuyItem now takes a currency" --from "Agent A" --to "Agent B"
+studio-connector plan --example > plan.toml
+studio-connector plan plan.toml
+```
+
+Load it again after a change. Work in progress is kept, and agents hear about it before their next edit. A task can't start until every field on its card is filled in, and tasks that wait on each other are refused.
+
+If the game already has something in it, open it in Studio and run `studio-connector scan`. It lists the scripts, remotes and UI for the agents, who add a line on what each piece does when they hand in work.
+
+Then tell each agent: "Do your part of the game with the studio-connector tools."
+
+## What an agent does
+
+1. `get_briefing` returns the brief, the rules, its task card, the contracts that task uses and saved progress.
+2. `start_task` takes the task. The agent says it back in its own words, which you can read in `studio-connector status`, and its area is claimed.
+3. `publish_contract` says how others connect to its piece. An agent whose task needs a contract calls `wait_for_contracts`.
+4. It builds inside its area, and leaves notes with `save_progress`.
+5. `finish_task` hands the work in with what it checked.
+
+It can also `claim` or `release` more, send a `message`, and read `team_updates`.
+
+When a contract changes, everyone who builds on it is told, and work already handed in is reopened.
+
+## Follow and review
+
+```
 studio-connector status
-studio-connector release ServerScriptService.ShopServer --agent "Agent A"
+studio-connector accept shop-server
+studio-connector send-back shop-window "The buttons are too small on phones"
+studio-connector send-back shop-window "Someone else will do this" --reopen
+studio-connector say "Use blue, not green" --from "Mo" --to "Agent B"
 ```
 
-Claims, messages and an activity log are kept in `.studio-connector` in your home folder. Pass `--room <folder>` to use another one.
+Claims that agents take run out two minutes after the agent disconnects, and then another agent can take over the task with its notes. Work waiting for review stays claimed. To let an agent edit something without a task card, claim it for them. That claim stays until you release it:
+
+```
+studio-connector claim Workspace.Lobby --agent "Agent A" --task "Move the spawn"
+studio-connector release Workspace.Lobby --agent "Agent A"
+```
+
+Everything is kept in `.studio-connector` in your home folder, with a log of every call. Pass `--room <folder>` to use another one.
 
 ## What gets checked
 
-| Call | What happens |
-| --- | --- |
-| Reading, searching, playtesting | Passes |
-| Any change while team updates are unread | Held until the agent calls `team_updates` |
-| `multi_edit` | Refused inside another agent's claim |
-| `execute_luau` on the place | Refused if it names something another agent has claimed. While others hold claims, also refused if it writes script source or clears a container |
-| `insert_asset`, `generate_*` | Refused inside another agent's claim |
-| Any other tool | Refused if it names a path inside another agent's claim |
+Reading, searching and playtesting always pass. A change to the place is stopped when:
 
-The `execute_luau` check reads the code before it runs, so code that hides what it touches can still get through. The Studio plugin will catch that by comparing real changes to claims.
+| Reason | Tools |
+| --- | --- |
+| The agent hasn't read the briefing since it connected | All |
+| It's inside another agent's claim | All |
+| There are team updates the agent hasn't read | All |
+| The agent has no task or claim | All |
+| It's outside the agent's own area | `multi_edit`, `insert_asset`, `generate_*` |
+| The task's own contract isn't published, or one it waits for isn't | All |
+| It names something another agent has claimed, or writes script source or clears a container while others hold claims | `execute_luau` |
+| It opens or closes a place | `open_place`, `close_place` |
+
+Without a plan, only other agents' claims and unread updates stop an edit.
+
+The `execute_luau` check reads the code before it runs, so code that hides what it touches, or changes something nobody has claimed, can still get through. The Studio plugin will catch that by comparing real changes to claims.
 
 ## Phase 1 test
 
