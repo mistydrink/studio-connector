@@ -4,11 +4,11 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use studio_connector::{room::RoomStore, setup, studio};
-use testkit::{FakeAgent, all_text};
+use studio_connector::{room::RoomStore, setup};
+use testkit::StudioClient;
 
 const SERVER: &str = "ServerScriptService.ShopServer";
 const WINDOW: &str = "StarterGui.ShopWindow";
@@ -111,11 +111,12 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
         ]
     };
 
-    let mut direct = Direct::open(&studio)?;
-    direct.reset(SERVER, "Script", SERVER_SOURCE)?;
-    direct.reset(WINDOW, "LocalScript", WINDOW_SOURCE)?;
-    let server_before = direct.read(SERVER)?;
-    let window_before = direct.read(WINDOW)?;
+    let custom: Vec<_> = studio.iter().map(Into::into).collect();
+    let mut direct = StudioClient::open(&custom)?;
+    reset(&mut direct, SERVER, "Script", SERVER_SOURCE)?;
+    reset(&mut direct, WINDOW, "LocalScript", WINDOW_SOURCE)?;
+    let server_before = read(&mut direct, SERVER)?;
+    let window_before = read(&mut direct, WINDOW)?;
     drop(direct);
 
     let room = RoomStore::new(dir.join("room"));
@@ -135,9 +136,9 @@ fn run(cli: &Cli, number: usize) -> Result<Vec<String>> {
     }
     let finished = ask(cli, &dir, &work, &serve)?;
 
-    let mut direct = Direct::open(&studio)?;
-    let server = direct.read(SERVER)?;
-    let window = direct.read(WINDOW)?;
+    let mut direct = StudioClient::open(&custom)?;
+    let server = read(&mut direct, SERVER)?;
+    let window = read(&mut direct, WINDOW)?;
     let log: Vec<Value> = fs::read_to_string(room.dir().join("activity.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -266,91 +267,25 @@ fn sibling(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-struct Direct {
-    agent: Option<FakeAgent<ChildStdout, ChildStdin>>,
-    child: Child,
-    studio_id: String,
+fn reset(studio: &mut StudioClient, path: &str, class: &str, source: &str) -> Result<()> {
+    let (service, name) = path.split_once('.').context("path needs a service")?;
+    studio.call(
+        "execute_luau",
+        json!({"code": format!(
+            "local old = game:GetService(\"{service}\"):FindFirstChild(\"{name}\") if old then old:Destroy() end"
+        )}),
+    )?;
+    studio.call(
+        "multi_edit",
+        json!({"file_path": format!("game.{path}"), "className": class,
+            "edits": [{"old_string": "", "new_string": source}]}),
+    )?;
+    Ok(())
 }
 
-impl Direct {
-    fn open(studio: &[String]) -> Result<Self> {
-        let custom: Vec<_> = studio.iter().map(Into::into).collect();
-        let mut child = studio::command(&custom)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let from = child.stdout.take().context("no output")?;
-        let to = child.stdin.take().context("no input")?;
-        let (mut agent, _) = FakeAgent::connect(from, to)?;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let studio_id = loop {
-            let text = all_text(&agent.call("list_roblox_studios", json!({}))?);
-            let list: Value = serde_json::from_str(&text).unwrap_or_default();
-            match list["studios"].as_array().map(Vec::as_slice) {
-                Some([one]) => break one["id"].as_str().context("no Studio id")?.to_string(),
-                Some([_, _, ..]) => bail!("more than one Studio is open"),
-                _ if Instant::now() > deadline => bail!("no Studio is open: {text}"),
-                _ => thread::sleep(Duration::from_millis(500)),
-            }
-        };
-        Ok(Self {
-            agent: Some(agent),
-            child,
-            studio_id,
-        })
-    }
-
-    fn call(&mut self, tool: &str, mut arguments: Value) -> Result<String> {
-        arguments["studio_id"] = self.studio_id.clone().into();
-        arguments["datamodel_type"] = "Edit".into();
-        let result = self
-            .agent
-            .as_mut()
-            .context("closed")?
-            .call(tool, arguments)?;
-        let text = all_text(&result);
-        if result["isError"] == true {
-            bail!("{tool}: {text}");
-        }
-        Ok(text)
-    }
-
-    fn reset(&mut self, path: &str, class: &str, source: &str) -> Result<()> {
-        let (service, name) = path.split_once('.').context("path needs a service")?;
-        self.call(
-            "execute_luau",
-            json!({"code": format!(
-                "local old = game:GetService(\"{service}\"):FindFirstChild(\"{name}\") if old then old:Destroy() end"
-            )}),
-        )?;
-        self.call(
-            "multi_edit",
-            json!({"file_path": format!("game.{path}"), "className": class,
-                "edits": [{"old_string": "", "new_string": source}]}),
-        )?;
-        Ok(())
-    }
-
-    fn read(&mut self, path: &str) -> Result<String> {
-        self.call(
-            "script_read",
-            json!({"target_file": format!("game.{path}")}),
-        )
-    }
-}
-
-impl Drop for Direct {
-    fn drop(&mut self) {
-        self.agent = None;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn read(studio: &mut StudioClient, path: &str) -> Result<String> {
+    studio.call(
+        "script_read",
+        json!({"target_file": format!("game.{path}")}),
+    )
 }

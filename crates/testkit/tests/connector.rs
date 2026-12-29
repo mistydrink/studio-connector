@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::thread::{self, JoinHandle};
 use studio_connector::{proxy, room::RoomStore};
-use testkit::{FakeAgent, all_text};
+use testkit::{McpClient, all_text};
 
 struct Game {
     dir: tempfile::TempDir,
     room: RoomStore,
 }
 
-type Agent = FakeAgent<PipeReader, PipeWriter>;
+type Agent = McpClient<PipeReader, PipeWriter>;
 
 impl Game {
     fn new() -> Self {
@@ -43,7 +43,7 @@ impl Game {
         let (name, room) = (name.to_string(), self.room.clone());
         let running =
             thread::spawn(move || proxy::run(&name, room, connector_in, connector_out, studio));
-        let (agent, hello) = FakeAgent::connect(agent_in, agent_out).unwrap();
+        let (agent, hello) = McpClient::connect("fake-agent", agent_in, agent_out).unwrap();
         (agent, hello, running)
     }
 }
