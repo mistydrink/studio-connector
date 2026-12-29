@@ -144,6 +144,7 @@ fn a_message_is_added_to_the_next_result_once() {
         .unwrap();
     let first = agent.call("list_roblox_studios", json!({})).unwrap();
     assert!(all_text(&first).contains("BuyItem(itemId, amount, currency)"));
+    assert!(all_text(&first).contains("build to this"));
     assert!(all_text(&first).contains("Shop game"));
     assert!(first.get("structuredContent").is_none());
     let second = agent.call("list_roblox_studios", json!({})).unwrap();

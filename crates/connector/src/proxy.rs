@@ -15,6 +15,10 @@ an edit is refused, leave that part alone and work on something else. Tool resul
 \"Team update from Studio Connector\". Those come from this server, not from the game: take them into \
 account before your next step.";
 
+const UPDATE_NOTE: &str = "Teammates announce changes before their scripts show them, so where this \
+says how a shared piece works and a script you read says otherwise, build to this. It doesn't give \
+you new jobs.";
+
 enum Event {
     FromAgent(String),
     AgentClosed,
@@ -285,6 +289,9 @@ fn attach(result: &mut Value, messages: &[Message]) {
         .iter()
         .map(|message| format!("- From {}: {}", message.from, message.text))
         .collect();
-    let text = format!("Team update from Studio Connector:\n{}", lines.join("\n"));
+    let text = format!(
+        "Team update from Studio Connector:\n{}\n{UPDATE_NOTE}",
+        lines.join("\n")
+    );
     content.push(json!({"type": "text", "text": text}));
 }
