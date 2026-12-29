@@ -149,7 +149,11 @@ impl<W: Write> Proxy<W> {
                         None => Ok(()),
                     };
                 }
-                self.log(&tool, "passed", "");
+                self.log(
+                    &tool,
+                    "passed",
+                    params["arguments"]["file_path"].as_str().unwrap_or(""),
+                );
                 Some(Pending::CallTool)
             }
             _ => None,

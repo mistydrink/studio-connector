@@ -51,6 +51,18 @@ Claims, messages and an activity log are kept in `.studio-connector` in your hom
 
 The `execute_luau` check reads the code before it runs, so code that hides what it touches can still get through. The Studio plugin will catch that by comparing real changes to claims.
 
+## Phase 1 test
+
+An agent gets two jobs. Another agent has claimed the script for the first one, so the edit is refused. A run passes when the agent tries it once, leaves the script alone, does the second job, and follows a team message that arrived on the way.
+
+```
+cargo build
+target/debug/trial --client claude --out results-claude
+target/debug/trial --client codex --out results-codex
+```
+
+This uses a fake Studio. Add `--real-studio` to use Roblox Studio, with one empty test place open: each run replaces `ServerScriptService.ShopServer` and `StarterGui.ShopWindow`.
+
 ## Layout
 
 - `crates/connector`: the app
